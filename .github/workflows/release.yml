@@ -57,11 +57,11 @@ jobs:
           sed -i "s/^__version__ = '[0-9.]*'/__version__ = '$version'/" pcap_analyzer.py
           tagged=$(git ls-remote --tags origin "refs/tags/v$version" | cut -f1)
           if [ -n "$tagged" ]; then
-            # An earlier run may have pushed the tag and then failed to create the release.
+            # An earlier run may have pushed the tag and then failed to publish the release.
             # Running again with "none" on that same commit finishes it.
             if [ "$BUMP" = none ] && [ "$tagged" = "$(git rev-parse HEAD)" ] \
-                && ! gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-              echo "The tag v$version exists without a release. This run finishes that release." >> "$GITHUB_STEP_SUMMARY"
+                && [ "$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null)" != false ]; then
+              echo "The tag v$version exists without a published release. This run finishes that release." >> "$GITHUB_STEP_SUMMARY"
             else
               echo "::error::v$version already exists. Choose patch, minor or major."
               exit 1
@@ -145,5 +145,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$VERSION" dist/pcap_analyzer.py dist/requirements.txt dist/SHA256SUMS \
-            --verify-tag --title "v$VERSION" --generate-notes
+          files=(dist/pcap_analyzer.py dist/requirements.txt dist/SHA256SUMS)
+          # gh creates a draft, uploads the files and then publishes, so a failed run can leave a draft
+          if [ "$(gh release view "v$VERSION" --json isDraft --jq .isDraft 2> /dev/null)" = true ]; then
+            gh release upload "v$VERSION" "${files[@]}" --clobber
+            gh release edit "v$VERSION" --verify-tag --draft=false
+          else
+            gh release create "v$VERSION" "${files[@]}" --verify-tag --title "v$VERSION" --generate-notes
+          fi
