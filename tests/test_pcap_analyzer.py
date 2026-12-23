@@ -615,6 +615,9 @@ class AnalyzerTest(unittest.TestCase):
                 (b'GET / HTTP/1.1\r\nHost: www.Example.com\r\n\r\n', ['www.example.com']),
                 (b'POST /a?b=c HTTP/1.0\r\nAccept: */*\r\nhOST:example.com:8080 \r\nContent-Length: 0\r\n', ['example.com']),
                 (b'OPTIONS * HTTP/1.1\r\nHost: example.com.\r\n', ['example.com']),
+                (b'PROPFIND /files HTTP/1.1\r\nHost: example.com\r\n\r\n', ['example.com']),
+                (b'M-SEARCH * HTTP/1.1\r\nHost: example.com\r\n\r\n', ['example.com']),
+                (b'\x00GET / HTTP/1.1\r\nHost: example.com\r\n\r\n', []),
                 (b'GET / HTTP/1.1\r\nHost: 8.8.8.8\r\n\r\n', []),
                 (b'GET / HTTP/1.1\r\nHost: [2001:db8::1]:80\r\n\r\n', []),
                 (b'GET / HTTP/1.1\r\nHost: \x1b[31m.example.com\r\n\r\n', []),
@@ -634,7 +637,7 @@ class AnalyzerTest(unittest.TestCase):
     def test_long_requests_do_not_take_long(self):
         start = time.monotonic()
         for request in (b'GET /' + b' HTTP/1.1' * 7000, b'GET / HTTP/1.1\r\n' + b'Host:\r\n' * 8000,
-                        b'GET / HTTP/1.1\r\nHost: ' + b'a' * 60000, b'GET / HTTP/1.1\r\n' + b'a\r\n' * 20000):
+                        b'GET / HTTP/1.1\r\nHost: ' + b'a' * 60000, b'GET / HTTP/1.1\r\n' + b'a\r\n' * 20000, b'A' * 60000):
             self.assertIsNone(pcap_analyzer.HTTP_REQUEST.match(request))
         self.assertLess(time.monotonic() - start, 1)
 

@@ -62,7 +62,7 @@ MAX_HELLO_PACKETS = 100         # packets of such a message that are read. Usual
 MAX_PORTS = 50      # ports kept for each IP
 # The start of an unencrypted HTTP request to the server itself, up to the line with the name of the host.
 # Requests to a proxy start with a full address or CONNECT instead, and name another server.
-HTTP_REQUEST = re.compile(rb'(?:GET|HEAD|POST|PUT|DELETE|OPTIONS|PATCH) [/*][^\r\n]* HTTP/1\.[01]\r\n'
+HTTP_REQUEST = re.compile(rb'[A-Za-z0-9!#$%&\'*+.^_`|~-]+ [/*][^\r\n]* HTTP/1\.[01]\r\n'
                           rb'(?:[^\r\n]+\r\n)*?(?i:host):[ \t]*([a-zA-Z0-9._-]+)(?::[0-9]*)?[ \t]*\r\n')
 MIN_HOSTNAME_WIDTH = 18
 GOOD_HOSTNAME_WIDTH = 32
