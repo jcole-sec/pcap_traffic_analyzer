@@ -1,0 +1,20 @@
+# Proposes updates of the Python packages and of the actions the workflows use.
+# Each proposal is a pull request, on which the tests run. Security fixes come when
+# they are published, whatever the schedule.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      python-packages:
+        patterns: ['*']
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']
