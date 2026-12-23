@@ -72,10 +72,11 @@ class FakeSniffer:
         self.packets, self.exception, self.stops_itself = packets, None, stops_itself
         self.error, self.stopped, self.delivered, self.interrupt = error, threading.Event(), threading.Event(), False
 
-    def start(self, interface, on_packet, count):
+    def start(self, interface, on_packet, count, capture_filter=None):
         if interface == 'missing0':
             raise pcap_analyzer.UnknownInterface(interface)
         self.arguments = (interface, count)
+        self.capture_filter = capture_filter
         self.thread = SnifferThread(target=self.run, args=(on_packet,), daemon=True)
         self.thread.sniffer = self
         self.thread.start()
@@ -494,12 +495,54 @@ class AnalyzerTest(unittest.TestCase):
             code, output = self.run_main('-i', 'missing0', directory=False)
         self.assertEqual(code, 2)
         self.assertIn('Unknown network interface: missing0', output)
-        for args in (['--count', '5'], ['--duration', '5'], ['-i', 'eth0', '--count', '0'],
+        for args in (['--count', '5'], ['--duration', '5'], ['--filter', 'tcp'], ['-i', 'eth0', '--count', '0'],
                      ['-i', 'eth0', '--duration', '-1'], ['-i', 'eth0', '-d', self.directory]):
             with self.subTest(args=args), self.assertRaises(SystemExit) as stop, \
                     mock.patch('sys.stderr', io.StringIO()):
                 pcap_analyzer.main(args)
             self.assertEqual(stop.exception.code, 2)
+
+    def test_live_capture_with_a_filter(self):
+        sniffer = FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8')))
+        saved = os.path.join(self.directory, 'out.json')
+        code, output = self.capture(sniffer, '--filter', 'tcp port 443', '-o', saved)
+        self.assertEqual((code, sniffer.capture_filter), (0, 'tcp port 443'))
+        self.assertIn('live capture on eth0, filter: tcp port 443', ' '.join(output.split()))
+        with open(saved, encoding='utf-8') as file:
+            self.assertEqual(json.load(file)[0]['source'], 'live capture on eth0, filter: tcp port 443')
+        sniffer = FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8')))
+        self.capture(sniffer)
+        self.assertIsNone(sniffer.capture_filter)
+
+    def test_bad_filter_is_reported_before_capturing(self):
+        def start(*args):
+            raise pcap_analyzer.BadFilter('syntax error\x1b[2J')
+        with mock.patch.object(pcap_analyzer, 'start_sniffer', start):
+            code, output = self.run_main('-i', 'eth0', '--filter', 'tcp prt 443', directory=False)
+        self.assertEqual(code, 2)
+        self.assertIn('The capture filter cannot be used: syntax error', output)
+        self.assertNotIn('\x1b', output)
+        self.assertNotIn('Capturing on', output)
+
+    def test_filters_are_checked(self):
+        from scapy.arch.common import compile_filter
+        from scapy.config import conf
+        try:
+            compile_filter('tcp', linktype=1)
+        except ImportError:
+            self.skipTest('libpcap is not installed')
+        interface = conf.iface.name
+        pcap_analyzer.check_filter('tcp port 443 or (udp and not port 53)', interface)
+        for expression, reason in (('tcp prt 443', 'syntax error'), ('port 99999', '99999'), ('(tcp', 'syntax error')):
+            with self.subTest(expression=expression), self.assertRaises(pcap_analyzer.BadFilter) as failure:
+                pcap_analyzer.check_filter(expression, interface)
+            self.assertIn(reason, str(failure.exception))
+            self.assertNotIn('Failed to compile', str(failure.exception))
+        with mock.patch('scapy.arch.common.compile_filter', side_effect=ImportError('libpcap is not available')), \
+                self.assertRaisesRegex(pcap_analyzer.BadFilter, 'need libpcap'):
+            pcap_analyzer.check_filter('tcp', interface)
+        with mock.patch('scapy.arch.common.compile_filter', side_effect=OSError('no rights')):
+            pcap_analyzer.check_filter('tcp', interface)
 
     def test_lists_interfaces(self):
         with mock.patch.object(pcap_analyzer, 'get_interfaces', return_value=[('eth0', 'eth0'), ('Wi-Fi', 'Intel [AX]')]):
@@ -715,7 +758,9 @@ class AnalyzerTest(unittest.TestCase):
 class RealCaptureTest(unittest.TestCase):
     """Captures real packets from a virtual network cable made for the test."""
 
-    def test_captures_from_an_interface(self):
+    def real_capture(self, packets, *options):
+        """Capture the packets on a new virtual cable. Returns the saved results by IP."""
+        from scapy.config import conf
         from scapy.sendrecv import sendp
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -723,28 +768,43 @@ class RealCaptureTest(unittest.TestCase):
         self.addCleanup(subprocess.run, ['ip', 'link', 'delete', 'pcaptest0'])
         for name in ('pcaptest0', 'pcaptest1'):
             subprocess.run(['ip', 'link', 'set', name, 'up'], check=True)
+        conf.ifaces.reload()    # Scapy remembers the interfaces, and these are new
         output = os.path.join(directory.name, 'out.json')
         script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'pcap_analyzer.py')
         environment = {name: value for name, value in os.environ.items() if name != 'THREATFOX_API_KEY'}
         process = subprocess.Popen(
-            [sys.executable, script, '-i', 'pcaptest1', '--duration', '4', '-o', output],
+            [sys.executable, script, '-i', 'pcaptest1', *options, '-o', output],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=environment)
         self.addCleanup(process.kill)
         for line in process.stdout:
             if 'Capturing on pcaptest1' in line:
                 break
-        sendp([LINK / IP(src='10.0.0.5', dst='192.0.43.8') / TCP()] * 3
-              + [LINK / IP(src='192.0.43.8', dst='10.0.0.5') / TCP()] * 2
-              + [LINK / IPv6(src='fd00::5', dst='2620:fe::fe') / TCP()], iface='pcaptest0', verbose=False)
+        sendp(packets, iface='pcaptest0', verbose=False)
         rest, _ = process.communicate(timeout=120)
         self.assertEqual(process.returncode, 0, rest)
         with open(output, encoding='utf-8') as file:
-            results = {result['ip']: result for result in json.load(file)}
+            return {result['ip']: result for result in json.load(file)}
+
+    def test_captures_from_an_interface(self):
+        results = self.real_capture(
+            [LINK / IP(src='10.0.0.5', dst='192.0.43.8') / TCP()] * 3
+            + [LINK / IP(src='192.0.43.8', dst='10.0.0.5') / TCP()] * 2
+            + [LINK / IPv6(src='fd00::5', dst='2620:fe::fe') / TCP()], '--duration', '4')
         self.assertEqual({ip: (result['packets_from'], result['packets_to']) for ip, result in results.items()},
                          {'192.0.43.8': (2, 3), '2620:fe::fe': (0, 1)})
         self.assertGreaterEqual(results['192.0.43.8']['bytes_to'], 3 * 54)
         self.assertEqual(results['192.0.43.8']['ports'], ['20/tcp'])
         self.assertEqual(results['192.0.43.8']['first_seen'][:2], '20')
+
+    def test_captures_only_what_the_filter_matches(self):
+        # Stops after the two matching packets. The duration only ends the test if the filter lets nothing through.
+        results = self.real_capture(
+            [LINK / IP(src='10.0.0.5', dst='192.0.43.8') / TCP(dport=443)] * 3
+            + [LINK / IP(src='10.0.0.5', dst='192.0.43.9') / UDP(dport=53)] * 2
+            + [LINK / IP(src='10.0.0.5', dst='192.0.43.10') / TCP(dport=80)],
+            '--filter', 'udp port 53', '--count', '2', '--duration', '20', '--no-lookup')
+        self.assertEqual({ip: result['packets_to'] for ip, result in results.items()}, {'192.0.43.9': 2})
+        self.assertEqual(results['192.0.43.9']['source'], 'live capture on pcaptest1, filter: udp port 53')
 
 
 if __name__ == '__main__':

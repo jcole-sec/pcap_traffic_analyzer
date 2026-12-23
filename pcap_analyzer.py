@@ -123,6 +123,11 @@ def parse_arguments(argv=None):
         help='With --interface: stop after this many packets.',
     )
     parser.add_argument(
+        '--filter', metavar='EXPRESSION',
+        help='With --interface: only capture the packets that match this filter,\n'
+             'in tcpdump syntax, such as "tcp port 443" or "not port 22".',
+    )
+    parser.add_argument(
         '--no-lookup', action='store_true',
         help='Send nothing to RIPE or ThreatFox. Shows what the traffic itself tells.',
     )
@@ -132,8 +137,8 @@ def parse_arguments(argv=None):
     )
     args = parser.parse_args(argv)
     if args.interface is None:
-        if args.duration is not None or args.count is not None:
-            parser.error('--duration and --count need --interface')
+        if args.duration is not None or args.count is not None or args.filter is not None:
+            parser.error('--duration, --count and --filter need --interface')
         if args.directory is None:
             args.directory = os.getcwd()
         if not os.path.isdir(args.directory):
@@ -562,16 +567,43 @@ class UnknownInterface(Exception):
     """There is no network interface with the given name."""
 
 
-def start_sniffer(interface, on_packet, count):
-    """ Starts capturing in the background, until stopped or count packets were seen """
+class BadFilter(Exception):
+    """The capture filter cannot be used. The message says why."""
+
+
+def check_filter(expression, interface):
+    """ Raises BadFilter if the capture filter is not valid. Checked first, so the capture doesn't fail later. """
+    from scapy.arch.common import compile_filter
+    try:
+        compile_filter(expression, iface=interface)
+    except ImportError as error:
+        raise BadFilter('Capture filters need libpcap, which was not found') from error
+    except Scapy_Exception as error:
+        # Scapy's message ends with the reason in brackets
+        reason = re.search(r'\((.*)\)\s*$', str(error), re.DOTALL)
+        raise BadFilter(reason.group(1) if reason else str(error)) from error
+    except OSError:
+        pass  # the interface could not be opened for the check; the capture itself reports that
+
+
+def start_sniffer(interface, on_packet, count, capture_filter=None):
+    """ Starts capturing in the background, until stopped or count matching packets were seen """
     from scapy.config import conf
     from scapy.sendrecv import AsyncSniffer
     try:
         conf.ifaces.dev_from_name(interface)
     except ValueError as error:
         raise UnknownInterface(interface) from error
-    sniffer = AsyncSniffer(iface=interface, prn=on_packet, store=False, count=count or 0)
+    if capture_filter:
+        check_filter(capture_filter, interface)
+    listening = threading.Event()
+    sniffer = AsyncSniffer(iface=interface, prn=on_packet, store=False, count=count or 0,
+                           filter=capture_filter or None, started_callback=listening.set)
     sniffer.start()
+    # Scapy opens the interface in the background. Packets sent before that would be missed,
+    # so this returns only once it is listening, or has failed.
+    while sniffer.thread.is_alive() and not listening.wait(0.05):
+        pass
     return sniffer
 
 
@@ -582,16 +614,20 @@ def show_interfaces():
 
 
 def capture_live(args):
-    """ Shows the public IPs in live traffic. Returns 0, 1 if the capture failed and 2 for an unknown interface """
+    """ Shows the public IPs in live traffic. Returns 0, 1 if the capture failed and 2 for a bad interface or filter """
     traffic = Traffic()
     try:
-        sniffer = start_sniffer(args.interface, traffic.add, args.count)
+        sniffer = start_sniffer(args.interface, traffic.add, args.count, args.filter)
     except UnknownInterface:
         console.print(f'[red]\\[!] Unknown network interface: {escape(args.interface)}. '
                       'Use --list-interfaces to see the names.[/red]')
         return 2
+    except BadFilter as error:
+        console.print(f'[red]\\[!] The capture filter cannot be used: {display(error)}[/red]')
+        console.print('    Filters use the tcpdump syntax, for example "tcp port 443" or "not port 22".')
+        return 2
     enricher = make_enricher(args)
-    source = f'live capture on {args.interface}'
+    source = f'live capture on {args.interface}' + (f', filter: {args.filter}' if args.filter else '')
     console.print(f'\\[*] Capturing on {escape(args.interface)}. Press Ctrl+C to stop.\n')
     stopping = threading.Lock()
 
