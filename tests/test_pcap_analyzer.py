@@ -11,8 +11,9 @@ from unittest import mock
 import requests
 from rich.console import Console
 from scapy.layers.inet import IP, TCP
+from scapy.layers.inet6 import IPv6
 from scapy.layers.l2 import ARP, Ether
-from scapy.utils import wrpcap
+from scapy.utils import wrpcap, wrpcapng
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pcap_analyzer
@@ -62,9 +63,12 @@ class AnalyzerTest(unittest.TestCase):
 
     def write_pcap(self, name, *ips):
         path = os.path.join(self.directory, name)
+        write = wrpcapng if name.endswith('ng') else wrpcap
         # Without explicit MAC addresses, Scapy would ask the local network for them
         link = Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02')
-        wrpcap(path, [link / ARP()] + [link / IP(src='192.168.1.5', dst=ip) / TCP() for ip in ips])
+        write(path, [link / ARP()] + [
+            link / (IPv6(src='fe80::1', dst=ip) if ':' in ip else IP(src='192.168.1.5', dst=ip)) / TCP()
+            for ip in ips])
         return path
 
     def run_main(self, key=KEY):
@@ -92,6 +96,39 @@ class AnalyzerTest(unittest.TestCase):
             '10.0.0.1', '172.16.0.1', '192.168.1.1', '127.0.0.1', '169.254.1.1', '0.0.0.0', '100.64.0.1',
             '224.0.0.251', '239.255.255.250', '255.255.255.255', '203.0.113.9', '9.9.9.9', '100.0.0.1'})
         self.assertEqual(ips, ['9.9.9.9', '100.0.0.1'])
+        ips = pcap_analyzer.get_public_ips({
+            '::1', '::', 'fe80::1', 'fd00::1', 'ff02::fb', '2001:db8::1', '2620:fe::fe', '9.9.9.9'})
+        self.assertEqual(ips, ['9.9.9.9', '2620:fe::fe'])
+
+    def test_every_capture_format_is_found(self):
+        os.mkdir(os.path.join(self.directory, 'sub'))
+        names = ['a.pcap', 'b.pcapng', 'c.cap', 'd.PCAP', os.path.join('sub', 'e.pcapng')]
+        for name in names:
+            self.write_pcap(name, '8.8.8.8', '2620:fe::fe')
+        for name in ('notes.txt', 'recap', 'a.pcap.md'):
+            open(os.path.join(self.directory, name), 'w').close()
+        self.assertEqual(pcap_analyzer.get_pcaps(self.directory),
+                         [os.path.join(self.directory, name) for name in names])
+        code, output = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(output.count(' 8.8.8.8 '), 5)
+        self.assertEqual(output.count(' 2620:fe::fe '), 5)
+
+    def test_cut_short_pcap_shows_the_complete_packets(self):
+        with open(self.write_pcap('a.pcap', '8.8.8.8', '9.9.9.9'), 'r+b') as file:
+            file.truncate(os.path.getsize(file.name) - 10)
+        output = self.run_main()[1]
+        self.assertEqual(self.row(output, '8.8.8.8')[2], 'GOGL')
+
+    def test_ripe_falls_back_to_the_route(self):
+        self.ripe = response({'data': {
+            'records': [[{'key': 'No match found for + ! 2620', 'value': 'fe::fe.'}]],
+            'irr_records': [[{'key': 'route6', 'value': '2620:fe::/48'}, {'key': 'descr', 'value': 'Quad9'}]]}})
+        self.assertEqual(pcap_analyzer.ripe_lookup('2620:fe::fe'), ('2620:fe::/48', 'Quad9', '-'))
+        self.ripe = response({'data': {'records': [[
+            {'key': 'inet6num', 'value': '2a00:1450::/37'}, {'key': 'netname', 'value': 'GOOGLE'},
+            {'key': 'country', 'value': 'ie'}]]}})
+        self.assertEqual(pcap_analyzer.ripe_lookup('2a00:1450::e'), ('2a00:1450::/37', 'GOOGLE', 'IE'))
 
     def test_missing_key_is_explained_and_not_reported_as_clean(self):
         self.write_pcap('a.pcap', '8.8.8.8')
@@ -138,6 +175,9 @@ class AnalyzerTest(unittest.TestCase):
         self.threatfox = response({'query_status': 'ok', 'data': [
             ioc('8.8.8.80:443', 100), ioc('18.8.8.8:443', 100), ioc('8.8.8.8.9', 100)]})
         self.assertEqual(pcap_analyzer.threatfox_lookup('8.8.8.8', KEY), ('-', '-', '-'))
+        self.threatfox = response({'query_status': 'ok', 'data': [
+            ioc('[2620:fe::fe1]:443', 100), ioc('[1:2620:fe::fe]:443', 100), ioc('[2620:FE::FE]:443', 25)]})
+        self.assertEqual(pcap_analyzer.threatfox_lookup('2620:fe::fe', KEY)[0], '25')
 
     def test_threatfox_shows_the_most_certain_match(self):
         self.threatfox = response({'query_status': 'ok', 'data': [
