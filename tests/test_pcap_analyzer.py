@@ -720,6 +720,21 @@ class AnalyzerTest(unittest.TestCase):
         for ip in ips:
             self.assertEqual(self.details(output, ip)[1], 'GOGL')
 
+    def test_terminal_output_is_plain_ascii(self):
+        self.write_pcap('a.pcap', '8.8.8.8', '1.1.1.1', '9.9.9.9')
+        self.delay = 0.15    # long enough to draw the progress bar while it is partly done
+        for width in (40, 120):
+            with self.subTest(width=width):
+                self.output.seek(0)
+                self.output.truncate()
+                console = pcap_analyzer.make_console(file=self.output, width=width, force_terminal=True,
+                                                     color_system='standard', legacy_windows=False)
+                with mock.patch.object(pcap_analyzer, 'console', console):
+                    code, output = self.run_main()
+                self.assertEqual(code, 0)
+                self.assertRegex(output, r'Working\.\.\..*---.*100%')
+                self.assertTrue(output.isascii(), sorted(set(filter(lambda character: not character.isascii(), output))))
+
     def test_unexpected_lookup_error_does_not_stop_the_run(self):
         self.write_pcap('a.pcap', '8.8.8.8', '9.9.9.9', '1.1.1.1')
         with mock.patch.object(pcap_analyzer, 'ripe_lookup', side_effect=KeyError('data')):
