@@ -561,6 +561,27 @@ class AnalyzerTest(unittest.TestCase):
         code, _ = self.run_main('--cache', os.path.join(self.directory, 'lookups.json'), '-o', path)
         self.assertEqual(code, 0)
 
+    def test_only_the_busiest_ips_are_shown(self):
+        more = [LINK / IP(src='192.168.1.5', dst=ip) / TCP() for ip in ('9.9.9.9', '9.9.9.9', '1.1.1.1')]
+        self.write_pcap('a.pcap', '8.8.8.8', '1.1.1.1', '9.9.9.9', more=more)
+        path = os.path.join(self.directory, 'results.json')
+        code, output = self.run_main('--top', '2', '-o', path)
+        self.assertEqual(code, 0)
+        self.assertEqual([row[0] for row in self.rows(output)], ['IP', '9.9.9.9', '1.1.1.1'])
+        self.assertIn('Left out because of --top: 1 ', output)
+        self.assertEqual(self.request.call_count, 4, 'the others are not looked up')
+        with open(path, encoding='utf-8') as file:
+            self.assertEqual([result['ip'] for result in json.load(file)], ['9.9.9.9', '1.1.1.1'])
+        self.output.truncate(0)
+        self.assertNotIn('because of --top', self.run_main('--top', '3')[1])
+
+        self.output.truncate(0)
+        self.request.reset_mock()
+        packets = self.packets(('8.8.8.8', '192.168.1.5'), ('192.168.1.5', '9.9.9.9'), ('192.168.1.5', '9.9.9.9'))
+        code, output = self.capture(FakeSniffer(packets), '--top', '1')
+        self.assertEqual((code, self.request.call_count), (0, 2))
+        self.assertEqual([row[0] for row in self.rows(output)][-1], '9.9.9.9')
+
     def test_failed_lookups_are_not_saved(self):
         self.write_pcap('a.pcap', '8.8.8.8')
         cache = os.path.join(self.directory, 'lookups.json')

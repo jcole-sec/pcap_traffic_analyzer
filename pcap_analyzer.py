@@ -169,6 +169,11 @@ def parse_arguments(argv=None):
              'in tcpdump syntax, such as "tcp port 443" or "not port 22".',
     )
     parser.add_argument(
+        '--top', metavar='N', type=positive(int),
+        help='Only look up, show and save the N public IPs with the most packets\n'
+             'of each pcap or capture.',
+    )
+    parser.add_argument(
         '--no-lookup', action='store_true',
         help='Send nothing to RIPE or ThreatFox. Shows what the traffic itself tells.',
     )
@@ -920,6 +925,18 @@ def show_interfaces():
     return 0
 
 
+def show_table(title, source, traffic, args, enricher):
+    """ Looks up the IPs and shows the table. Returns the results for a file, which name the source. """
+    rows = traffic.rows()
+    left_out = len(rows) - len(rows[:args.top])
+    rows = enricher.describe_all(rows[:args.top])
+    console.print()
+    console.print(build_table(title, rows, enricher.unused_fields()))
+    if left_out:
+        console.print(f'\\[*] Left out because of --top: {left_out} public IPs with fewer packets')
+    return [export_row(source, row) for row in rows]
+
+
 def capture_live(args):
     """ Shows the public IPs in live traffic. Returns 0, 1 if the capture failed and 2 for a bad interface or filter """
     traffic = Traffic()
@@ -940,7 +957,7 @@ def capture_live(args):
     try:
         with Live(console=console, auto_refresh=False, transient=True) as live:
             while sniffer.thread.is_alive() and (end is None or time.monotonic() < end):
-                shown = traffic.rows(LIVE_ROWS)
+                shown = traffic.rows(min(LIVE_ROWS, args.top or LIVE_ROWS))
                 # The lookups run in the background, so they hold up neither the table nor the end of the capture
                 for row in shown:
                     enricher.start(row['ip'])
@@ -965,10 +982,7 @@ def capture_live(args):
         code = 1
     if code and not traffic.rows():
         return code
-    final = enricher.describe_all(traffic.rows())
-    console.print()
-    console.print(build_table(source, final, enricher.unused_fields()))
-    return finish(args.output, [export_row(source, row) for row in final], code)
+    return finish(args.output, show_table(source, source, traffic, args, enricher), code)
 
 
 def main(argv=None):
@@ -1008,10 +1022,7 @@ def main(argv=None):
             console.print(f'[red]\\[!] Could not read {escape(pcap)}: {escape(str(error))}[/red]')
             unreadable += 1
             continue
-        rows = enricher.describe_all(traffic.rows())
-        console.print()
-        console.print(build_table(f'pcap: {pcap}', rows, enricher.unused_fields()))
-        results.extend(export_row(pcap, row) for row in rows)
+        results.extend(show_table(f'pcap: {pcap}', pcap, traffic, args, enricher))
     return finish(args.output, results, 1 if unreadable else 0)
 
 

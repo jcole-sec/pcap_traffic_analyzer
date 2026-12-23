@@ -100,8 +100,8 @@ $env:THREATFOX_API_KEY = "<your key>"      # PowerShell
 ```
 usage: pcap_analyzer.py [-h] [-d DIRECTORY | -i INTERFACE | --list-interfaces]
                         [--duration SECONDS] [--count PACKETS]
-                        [--filter EXPRESSION] [--no-lookup] [--cache FILE]
-                        [-o FILE] [--version]
+                        [--filter EXPRESSION] [--top N] [--no-lookup]
+                        [--cache FILE] [-o FILE] [--version]
 
 pcap_analyzer.py is a script that will:
     * recurse through a provided directory to identify pcaps,
@@ -122,6 +122,8 @@ options:
   --count PACKETS       With --interface: stop after this many packets.
   --filter EXPRESSION   With --interface: only capture the packets that match this filter,
                         in tcpdump syntax, such as "tcp port 443" or "not port 22".
+  --top N               Only look up, show and save the N public IPs with the most packets
+                        of each pcap or capture.
   --no-lookup           Send nothing to RIPE or ThreatFox. Shows what the traffic itself tells.
   --cache FILE          Remember lookup results in this .json file and use them in later runs,
                         those from ThreatFox for a day and those from RIPE for a week.
