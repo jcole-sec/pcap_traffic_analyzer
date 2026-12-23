@@ -425,6 +425,34 @@ class AnalyzerTest(unittest.TestCase):
         packets = [first[0], second[0], first[0], first[0], second[1], second[1], first[1]]
         self.assertEqual(self.hostnames(*packets), {'8.8.8.8': ['first.example'], '1.1.1.1': ['second.example']})
 
+    def test_split_server_names_may_arrive_out_of_order(self):
+        hello = client_hello('www.example.com')
+        packets = tls_packets(hello, sizes=(10, 10, 10, 10))
+        generator = random.Random(1)
+        for number in range(20):
+            rest = packets[1:] + generator.sample(packets, 2)
+            generator.shuffle(rest)
+            with self.subTest(number=number):
+                self.assertEqual(self.hostnames(packets[0], *rest), {'8.8.8.8': ['www.example.com']})
+        # The packets may also be cut in other places when they are sent again
+        again = tls_packets(hello, sizes=(25,))
+        self.assertEqual(self.hostnames(packets[0], packets[2], *again), {'8.8.8.8': ['www.example.com']})
+
+    def test_reused_connection_after_an_unfinished_message(self):
+        unfinished = tls_packets(client_hello('old.example'), sizes=(60,))[0]
+        new = tls_packets(client_hello('new.example'), sizes=(60,), seq=2 ** 31)
+        self.assertEqual(self.hostnames(unfinished, *new), {'8.8.8.8': ['new.example']})
+
+    def test_unfinished_tls_messages_use_little_memory(self):
+        traffic = pcap_analyzer.Traffic()
+        for port in range(1000, 1010 + pcap_analyzer.MAX_HELLOS):
+            traffic.add(IP(bytes(IP(dst='8.8.8.8') / TCP(sport=port, seq=0) / Raw(b'\x16\x03\x01\x40\x00\x01'))))
+            for position in range(7, 30000, 4000):
+                traffic.add(IP(bytes(IP(dst='8.8.8.8') / TCP(sport=port, seq=position) / Raw(b'x' * 4000))))
+        self.assertLessEqual(len(traffic.hellos), pcap_analyzer.MAX_HELLOS)
+        for _, pieces in traffic.hellos.values():
+            self.assertLessEqual(sum(map(len, pieces.values())), pcap_analyzer.MAX_HELLO_SIZE)
+
     def test_damaged_tls_messages_are_ignored(self):
         hello = client_hello('www.example.com')
         generator = random.Random(1)
