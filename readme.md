@@ -43,7 +43,7 @@ Script steps:
 
 Data returned includes:
 - Public IP Address, with the busiest first
-- Host name of the IP, taken from the DNS answers and from the start of TLS connections (such as HTTPS) in the capture. A program can send any name when it connects, so treat it as a hint. (`+1` means there are more; files saved with `--output` list up to five)
+- Host name of the IP, taken from the DNS answers, the start of TLS connections (such as HTTPS) and unencrypted HTTP requests in the capture. A program can send any name when it connects, so treat it as a hint. (`+1` means there are more; files saved with `--output` list up to five)
 - Ports used with that IP, with the busiest first (`+2` means there are more; saved files list the 50 busiest). The lower port of each packet is counted, since the higher one is usually the client's temporary port
 - Number of packets and bytes sent from and to that IP
 - When the IP was first and last seen (in saved files only)
