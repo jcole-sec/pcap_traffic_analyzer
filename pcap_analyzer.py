@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import zlib
+from collections import Counter
 
 import requests
 from rich.console import Console
@@ -63,9 +64,9 @@ def get_pcaps(srcdir):
     )
 
 
-def get_ips_from_pcap(pcap):
-    """ Returns a set of unique IPs from pcap packets """
-    ips = set()
+def count_packets(pcap):
+    """ Returns how many packets each IP in a pcap sent, and how many it received """
+    sent, received = Counter(), Counter()
     # Opened here because Scapy leaves a damaged file open, which locks it on Windows
     with open(pcap, 'rb') as file:
         compressed = file.peek(2)[:2] == b'\x1f\x8b'
@@ -74,8 +75,9 @@ def get_ips_from_pcap(pcap):
             for packet in PcapReader(stream):
                 for layer in (IP, IPv6):
                     if layer in packet:
-                        ips.update((packet[layer].src, packet[layer].dst))
-    return ips
+                        sent[packet[layer].src] += 1
+                        received[packet[layer].dst] += 1
+    return sent, received
 
 
 def get_public_ips(ips):
@@ -179,6 +181,8 @@ def build_table(pcap, rows):
     table = Table(title=f'Public IPs from pcap: {escape(pcap)}',
                   caption=f'{NO_RESULT} no data   {NOT_CHECKED} not checked')
     table.add_column('IP', style='cyan', no_wrap=True)
+    for name in ('Pkts From', 'Pkts To'):
+        table.add_column(name, justify='right')
     for name in ('Net Range', 'Net Name', 'Country'):
         table.add_column(name, style='dim cyan')
     for name in ('Mal Score', 'Mal Type', 'Mal Alias'):
@@ -208,12 +212,14 @@ def main(argv=None):
     for pcap in pcaps:
         console.print(f'\n\\[*] Processing PCAP: {escape(pcap)}\n')
         try:
-            ips = get_public_ips(get_ips_from_pcap(pcap))
+            sent, received = count_packets(pcap)
         except (OSError, EOFError, zlib.error, Scapy_Exception) as error:
             console.print(f'[red]\\[!] Could not read {escape(pcap)}: {escape(str(error))}[/red]')
             unreadable += 1
             continue
-        rows = [(ip, *enricher.lookup(ip)) for ip in track(ips, console=console)]
+        ips = get_public_ips(sent.keys() | received.keys())
+        ips.sort(key=lambda ip: sent[ip] + received[ip], reverse=True)
+        rows = [(ip, sent[ip], received[ip], *enricher.lookup(ip)) for ip in track(ips, console=console)]
         console.print()
         console.print(build_table(pcap, rows))
     return 1 if unreadable else 0
