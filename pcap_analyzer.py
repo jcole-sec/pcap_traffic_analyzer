@@ -201,7 +201,16 @@ def parse_arguments(argv=None):
             parser.error('the output file must end in .csv or .json')
         if os.path.isdir(args.output) or not os.path.isdir(os.path.dirname(args.output) or '.'):
             parser.error(f'cannot create the output file: {args.output}')
+        if args.cache is not None and same_file(args.cache, args.output):
+            parser.error('--cache and --output must be different files')
     return args
+
+
+def same_file(one, other):
+    """ Whether two paths lead to the same file, which may not exist yet """
+    if os.path.exists(one) and os.path.exists(other):
+        return os.path.samefile(one, other)
+    return os.path.normcase(os.path.realpath(one)) == os.path.normcase(os.path.realpath(other))
 
 
 def get_pcaps(srcdir):
