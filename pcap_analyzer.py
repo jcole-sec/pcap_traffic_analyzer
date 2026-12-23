@@ -54,6 +54,9 @@ NOT_CHECKED = '?'   # the lookup failed or was skipped, so nothing is known
 FORMULA_STARTS = tuple('=+-@\uff1d\uff0b\uff0d\uff20')     # including the full-width forms of these four signs
 LIVE_ROWS = 20      # IPs shown while capturing; the final table has all of them
 MAX_HOSTNAMES = 5   # host names kept for each IP
+MAX_HELLOS = 100    # TLS connections whose first message is waiting for its next packet
+MAX_HELLO_SIZE = 2 ** 14        # bytes of such a message that are kept
+MAX_HELLO_PACKETS = 100         # packets of such a message that are read. Usually there are one to three.
 MAX_PORTS = 50      # ports kept for each IP
 MIN_HOSTNAME_WIDTH = 18
 GOOD_HOSTNAME_WIDTH = 32
@@ -211,6 +214,47 @@ def clean_hostname(name):
     return ''.join(character if '!' <= character <= '~' else '?' for character in text)
 
 
+def first_message(data):
+    """ Returns the first message of a TLS connection, which can be spread over several records, and whether
+        the rest of it is still to come """
+    message, position = b'', 0
+    while data[position:position + 2] == b'\x16\x03'[:len(data) - position]:     # a record with setup messages
+        if position + 5 > len(data):
+            return message, True
+        end = position + 5 + int.from_bytes(data[position + 3:position + 5], 'big')
+        message += data[position + 5:end]
+        if len(message) >= 4 + int.from_bytes(message[1:4], 'big') > 4:
+            return message, False
+        if end >= len(data):
+            return message, True
+        position = end
+    return message, False
+
+
+def server_name(hello):
+    """ Returns the name of the server a TLS connection is for, from its first message, or b'' if it is not there.
+        The message may be incomplete. Raises an IndexError if it ends early or is damaged. """
+    def number(position, size):
+        if position + size > len(hello):
+            raise IndexError
+        return int.from_bytes(hello[position:position + size], 'big')
+
+    position = 38                               # after the message type, length, version and random bytes
+    position += 1 + number(position, 1)         # session ID
+    position += 2 + number(position, 2)         # cipher suites
+    position += 1 + number(position, 1)         # compression methods
+    end = position + 2 + number(position, 2)    # extensions
+    position += 2
+    while position < end:
+        kind, size = number(position, 2), number(position + 2, 2)
+        if kind == 0:                           # server name: list length, name type, name length, name
+            length = number(position + 7, 2)
+            number(position + 9, length)        # the whole name must be there
+            return hello[position + 9:position + 9 + length] if number(position + 6, 1) == 0 else b''
+        position += 4 + size
+    return b''
+
+
 def service_port(packet):
     """ Returns the port a packet is for, such as (443, 'tcp'), or None """
     for layer, name in ((TCP, 'tcp'), (UDP, 'udp')):
@@ -243,7 +287,8 @@ class Traffic:
     def __init__(self):
         self.lock = threading.Lock()    # during a live capture, packets arrive on another thread
         self.ips = {}                   # public IP: its counters
-        self.hostnames = {}             # public IP: the names it was looked up under
+        self.hostnames = {}             # public IP: the names it was looked up or contacted under
+        self.hellos = {}                # TLS connection: where its first message starts, the pieces by position and the packets read
 
     def add(self, packet):
         with self.lock:
@@ -254,6 +299,12 @@ class Traffic:
                 if layer in packet:
                     self.count(packet[layer].src, 'from', port, size, packet.time)
                     self.count(packet[layer].dst, 'to', port, size, packet.time)
+            if TCP in packet:
+                ip = packet[TCP].underlayer     # of several IP layers in a tunnel, the one that TCP belongs to
+                while ip is not None and not isinstance(ip, (IP, IPv6)):
+                    ip = ip.underlayer
+                if ip is not None:
+                    self.learn_server_name(ip, packet[TCP])
             if DNS in packet:
                 try:
                     self.learn_hostnames(packet[DNS])
@@ -280,12 +331,56 @@ class Traffic:
         # The name that was asked for, since the answers may be for an alias of it
         name = clean_hostname(dns.qd[0].qname)
         for record in dns.an or ():
-            if name and record.type in (1, 28):  # A and AAAA
-                address = public_address(str(record.rdata))
-                if address:
-                    names = self.hostnames.setdefault(str(address), [])
-                    if name not in names and len(names) < MAX_HOSTNAMES:
-                        names.append(name)
+            if record.type in (1, 28):  # A and AAAA
+                self.add_hostname(str(record.rdata), name)
+
+    def add_hostname(self, ip, name):
+        address = public_address(ip)
+        if address and name:
+            names = self.hostnames.setdefault(str(address), [])
+            if name not in names and len(names) < MAX_HOSTNAMES:
+                names.append(name)
+
+    def learn_server_name(self, ip, tcp):
+        """ Learns the name of the server from the first message of a TLS connection, which is not encrypted.
+            That message is often larger than one packet. Its packets may be repeated or out of order, but the
+            first one must come first, since only it shows that a TLS connection starts. """
+        data = tcp.payload.original or bytes(tcp.payload)
+        connection = ip.src, tcp.sport, ip.dst, tcp.dport
+        sequence = tcp.seq
+        if tcp.flags & 2:       # SYN, which starts a connection and takes one number, before any data
+            sequence = (sequence + 1) % 2 ** 32
+            if connection in self.hellos and self.hellos[connection][0] != sequence:
+                del self.hellos[connection]     # from an earlier connection with the same ports
+        if not data:
+            return
+        first, pieces, packets = self.hellos.get(connection, (None, None, 0))
+        position = 0 if first is None else (sequence - first) % 2 ** 32
+        if first is None or position > MAX_HELLO_SIZE:
+            # The packet may end anywhere, even after the first byte
+            if data[:2] != b'\x16\x03'[:len(data)] or not public_address(ip.dst):
+                return      # not the start of a TLS connection to a public IP
+            first, pieces, packets, position = sequence, {}, 0, 0
+        pieces[position] = max(data, pieces.get(position, b''), key=len)
+
+        start = b''
+        for position in sorted(pieces):
+            if position > len(start):
+                break       # a packet is missing
+            start += pieces.pop(position)[len(start) - position:]
+        pieces[0] = start
+        self.hellos.pop(connection, None)
+        if start[5:6] not in (b'', b'\x01'):
+            return          # another kind of message
+        message, unfinished = first_message(start)
+        try:
+            self.add_hostname(ip.dst, clean_hostname(server_name(message)))
+        except IndexError:
+            size = sum(map(len, pieces.values()))
+            if unfinished and size <= MAX_HELLO_SIZE and packets < MAX_HELLO_PACKETS:
+                if len(self.hellos) >= MAX_HELLOS:      # forget the oldest, whose rest probably never came
+                    del self.hellos[next(iter(self.hellos))]
+                self.hellos[connection] = first, pieces, packets + 1
 
     def rows(self, limit=None):
         """ Returns what is known about each public IP, with the busiest first """
