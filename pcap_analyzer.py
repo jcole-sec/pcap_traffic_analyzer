@@ -33,6 +33,9 @@ THREATFOX_URL = 'https://threatfox-api.abuse.ch/api/v1/'
 PCAP_SUFFIXES = ('pcap', 'pcapng', '.cap')
 THREATFOX_KEY_VARIABLE = 'THREATFOX_API_KEY'
 TIMEOUT = 30        # seconds
+RETRIES = 2         # more tries when a service is busy or the connection drops, after 1 and 2 seconds
+BUSY_STATUSES = (429, 500, 502, 503, 504)
+MAX_RETRY_DELAY = 30    # seconds; if a service asks for more, the lookup fails instead
 NO_RESULT = '-'     # the service has no data
 NOT_CHECKED = '?'   # the lookup failed or was skipped, so nothing is known
 FORMULA_STARTS = tuple('=+-@＝＋－＠')     # including the full-width forms
@@ -67,6 +70,7 @@ EXTRA_COLUMNS = 9
 NO_WRAP = ('ip', 'hostnames', 'country', 'mal_score')
 
 console = Console()
+pause = time.sleep
 
 
 class LookupFailed(Exception):
@@ -268,10 +272,32 @@ def read_pcap(pcap):
     return traffic
 
 
-def request_json(service, method, url, **options):
-    """ Returns the JSON object a service answered with """
+def retry_delay(response, attempt):
+    """ Returns how many seconds to wait before asking a busy service again, or None if that is too long """
     try:
-        response = requests.request(method, url, timeout=TIMEOUT, **options)
+        delay = int(response.headers.get('Retry-After', ''))
+    except ValueError:
+        return 2 ** attempt
+    return max(delay, 1) if delay <= MAX_RETRY_DELAY else None
+
+
+def request_json(service, method, url, retries=RETRIES, **options):
+    """ Returns the JSON object a service answered with, asking again if it is busy """
+    for attempt in range(retries + 1):
+        try:
+            response = requests.request(method, url, timeout=TIMEOUT, **options)
+        except requests.RequestException as error:
+            # A dropped connection may work the next time. Waiting for a second timeout would take too long.
+            dropped = isinstance(error, requests.ConnectionError) and not isinstance(error, requests.Timeout)
+            if attempt == retries or not dropped:
+                raise LookupFailed(f'{service} lookup failed ({type(error).__name__})') from error
+            delay = 2 ** attempt
+        else:
+            delay = retry_delay(response, attempt) if response.status_code in BUSY_STATUSES else None
+            if attempt == retries or delay is None:
+                break
+        pause(delay)
+    try:
         response.raise_for_status()
         answer = response.json()
     except requests.HTTPError as error:
@@ -283,9 +309,9 @@ def request_json(service, method, url, **options):
     return answer
 
 
-def ripe_lookup(ip):
+def ripe_lookup(ip, retries=RETRIES):
     """ Returns the network range, network name and country registered for an IP """
-    answer = request_json('RIPE', 'GET', RIPE_URL, params={'resource': ip})
+    answer = request_json('RIPE', 'GET', RIPE_URL, retries, params={'resource': ip})
     details = {}
     routes = {}
     try:
@@ -306,9 +332,9 @@ def ripe_lookup(ip):
     )
 
 
-def threatfox_lookup(ip, key):
+def threatfox_lookup(ip, key, retries=RETRIES):
     """ Returns the confidence level, threat type and malware name ThreatFox has for an IP """
-    answer = request_json('ThreatFox', 'POST', THREATFOX_URL, headers={'Auth-Key': key},
+    answer = request_json('ThreatFox', 'POST', THREATFOX_URL, retries, headers={'Auth-Key': key},
                           json={'query': 'search_ioc', 'search_term': ip})
     status = answer.get('query_status')
     if status == 'no_result':
@@ -341,11 +367,17 @@ class Enricher:
         self.ripe = ripe
         self.results = {}
         self.reported = set()
+        self.failing = set()
 
     def attempt(self, lookup, *args):
+        # A service that is failing gets one try per IP until it answers again. Otherwise every IP
+        # would wait for the retries when there is no connection.
         try:
-            return lookup(*args)
+            result = lookup(*args, retries=0 if lookup in self.failing else RETRIES)
+            self.failing.discard(lookup)
+            return result
         except LookupFailed as error:
+            self.failing.add(lookup)
             if str(error) not in self.reported:
                 self.reported.add(str(error))
                 console.print(f'[yellow]\\[!] {escape(str(error))}. Affected IPs show "{NOT_CHECKED}".[/yellow]')
