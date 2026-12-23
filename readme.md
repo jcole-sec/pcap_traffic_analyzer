@@ -22,7 +22,7 @@ Anticipated users include:
 
 ```mermaid
 flowchart LR
-    A[Directory] -->|search recursively| B[pcap files]
+    A[Directory] -->|search recursively| B[Capture files]
     B -->|Scapy| C[Source and<br>destination IPs]
     C -->|remove duplicates,<br>private and reserved| D[Public IPs]
     D --> E[RIPE:<br>network and country]
@@ -32,8 +32,8 @@ flowchart LR
 ```
 
 Script steps:
-- Use `os.walk()` to retrieve a list of pcaps recursively from a directory
-- Use Scapy's `rdpcap` function to parse source and destination IP address values and append to list for unique values
+- Use `os.walk()` to retrieve a list of `.pcap`, `.pcapng` and `.cap` files recursively from a directory
+- Use Scapy's `PcapReader` to parse source and destination IPv4 and IPv6 address values and append to list for unique values
 - Use Python's `ipaddress` module to identify public IP addresses
 - Use RIR data to provide IP enrichment data. The script leverages the RIPE API, which is capable of retrieving other RIR data (ARIN, LACNIC, etc.)
 - Use ThreatFox's API to identify and characterize malicious IPs (needs a free API key)
