@@ -45,13 +45,16 @@ Data returned includes:
 - Public IP Address, with the busiest first
 - Host name the IP was looked up under, taken from the DNS answers in the capture (`+1` means there are more; files saved with `--output` list up to five)
 - Ports used with that IP, with the busiest first (`+2` means there are more; saved files list the 50 busiest). The lower port of each packet is counted, since the higher one is usually the client's temporary port
-- Number of packets sent from and to that IP
+- Number of packets and bytes sent from and to that IP
+- When the IP was first and last seen (in saved files only)
 - Network Range of associated IP (RIPE data)
 - Network name (RIPE data)
 - Country of IP registration (RIPE data)
 - A malware score based on Threatfox's confidence level (reference API documentation link below for details)
 - Threatfox's malware type classification (e.g., `botnet_cc`, `payload_delivery`, ...)
 - Threatfox's malware alias or common name (e.g., `Bokbot`, `CobaltStrike`, ...)
+
+A narrow terminal window shows fewer columns, so that those it shows are never cut off. The network range and the byte counts are left out first, then the ports and packet counts, and the lookup results last. The line below the table names the hidden columns. A very long host name is shortened with `…`. Files saved with `--output` always have everything.
 
 In the table, `-` means the service has no data for the IP. `?` means the IP was not checked, because the lookup failed or no ThreatFox key is set, so it is **not** a sign that the IP is clean.
 

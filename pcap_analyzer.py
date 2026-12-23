@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import datetime
 import functools
 import gzip
 import ipaddress
@@ -15,6 +16,7 @@ import zlib
 from collections import Counter
 
 import requests
+from rich.cells import cell_len
 from rich.console import Console
 from rich.live import Live
 from rich.markup import escape
@@ -37,23 +39,32 @@ FORMULA_STARTS = tuple('=+-@＝＋－＠')     # including the full-width forms
 LIVE_ROWS = 20      # IPs shown while capturing; the final table has all of them
 MAX_HOSTNAMES = 5   # host names kept for each IP
 MAX_PORTS = 50      # ports kept for each IP
+MIN_HOSTNAME_WIDTH = 18
+GOOD_HOSTNAME_WIDTH = 32
+MIN_WRAP_WIDTH = 12
 SHOWN_PORTS = 3     # ports of each IP in the table
 LOOKUP_FIELDS = ('net_range', 'net_name', 'country', 'mal_score', 'mal_type', 'mal_alias')
-EXPORT_FIELDS = ('source', 'ip', 'hostnames', 'ports', 'packets_from', 'packets_to', 'ripe_checked', *LOOKUP_FIELDS[:3],
-                 'threatfox_checked', *LOOKUP_FIELDS[3:])
-COLUMNS = (     # heading, field, style, alignment
-    ('IP', 'ip', 'cyan', 'left'),
-    ('Hostname', 'hostnames', 'cyan', 'left'),
-    ('Ports', 'ports', None, 'left'),
-    ('Pkts From', 'packets_from', None, 'right'),
-    ('Pkts To', 'packets_to', None, 'right'),
-    ('Net Range', 'net_range', 'dim cyan', 'left'),
-    ('Net Name', 'net_name', 'dim cyan', 'left'),
-    ('Country', 'country', 'dim cyan', 'left'),
-    ('Mal Score', 'mal_score', 'red', 'left'),
-    ('Mal Type', 'mal_type', 'red', 'left'),
-    ('Mal Alias', 'mal_alias', 'red', 'left'),
+EXPORT_FIELDS = ('source', 'ip', 'hostnames', 'ports', 'packets_from', 'packets_to', 'bytes_from', 'bytes_to',
+                 'first_seen', 'last_seen', 'ripe_checked', *LOOKUP_FIELDS[:3], 'threatfox_checked', *LOOKUP_FIELDS[3:])
+COLUMNS = (     # heading (short ones on two lines save room), field, style, alignment, importance
+    ('IP', 'ip', 'cyan', 'left', 0),
+    ('Hostname', 'hostnames', 'cyan', 'left', 1),
+    ('Ports', 'ports', None, 'left', 8),
+    ('Pkts\nFrom', 'packets_from', None, 'right', 7),
+    ('Pkts\nTo', 'packets_to', None, 'right', 7),
+    ('Bytes\nFrom', 'bytes_from', None, 'right', 9),
+    ('Bytes\nTo', 'bytes_to', None, 'right', 9),
+    ('Net Range', 'net_range', 'dim cyan', 'left', 10),
+    ('Net Name', 'net_name', 'dim cyan', 'left', 2),
+    ('Country', 'country', 'dim cyan', 'left', 3),
+    ('Mal\nScore', 'mal_score', 'red', 'left', 4),
+    ('Mal Type', 'mal_type', 'red', 'left', 5),
+    ('Mal Alias', 'mal_alias', 'red', 'left', 6),
 )
+# When the terminal is too narrow for all columns, those with the highest importance number are left out
+# first. The IP always stays. The extras, from this number up, are only shown if nothing has to be squeezed.
+EXTRA_COLUMNS = 9
+NO_WRAP = ('ip', 'hostnames', 'country', 'mal_score')
 
 console = Console()
 
@@ -189,20 +200,29 @@ class Traffic:
     def add(self, packet):
         with self.lock:
             port = service_port(packet)
+            # The size on the network, which is more than was saved if the capture cut packets short
+            size = packet.wirelen or len(packet.original)
             for layer in (IP, IPv6):
                 if layer in packet:
-                    self.count(packet[layer].src, 'packets_from', port)
-                    self.count(packet[layer].dst, 'packets_to', port)
+                    self.count(packet[layer].src, 'from', port, size, packet.time)
+                    self.count(packet[layer].dst, 'to', port, size, packet.time)
             if DNS in packet:
                 try:
                     self.learn_hostnames(packet[DNS])
                 except (AttributeError, IndexError, TypeError, ValueError):
                     pass  # a damaged DNS message
 
-    def count(self, ip, direction, port):
+    def count(self, ip, direction, port, size, time):
         if public_address(ip):
-            counters = self.ips.setdefault(ip, {'packets_from': 0, 'packets_to': 0, 'ports': Counter()})
-            counters[direction] += 1
+            counters = self.ips.get(ip)
+            if counters is None:
+                counters = self.ips[ip] = {'packets_from': 0, 'packets_to': 0, 'bytes_from': 0, 'bytes_to': 0,
+                                           'first_seen': float(time), 'last_seen': float(time), 'ports': Counter()}
+            counters[f'packets_{direction}'] += 1
+            counters[f'bytes_{direction}'] += size
+            # Packets are not always saved in order
+            counters['first_seen'] = min(counters['first_seen'], float(time))
+            counters['last_seen'] = max(counters['last_seen'], float(time))
             if port:
                 count_port(counters['ports'], port)
 
@@ -340,26 +360,91 @@ class Enricher:
         return {**row, **dict(zip(LOOKUP_FIELDS, result))}
 
 
-def display(value, shown=1):
-    """ Returns a value as text for the table, without characters that could change the terminal """
+def readable_size(size):
+    """ Returns a number of bytes as text, such as 1.5 MB """
+    for unit in ('B', 'kB', 'MB', 'GB'):
+        if size < 1000:
+            break
+        size /= 1000
+    else:
+        unit = 'TB'
+    return f'{size:.0f} {unit}' if unit == 'B' or size >= 100 else f'{size:.1f} {unit}'
+
+
+def display(value, shown=1, width=None):
+    """ Returns a value as text for the table, without characters that could change the terminal.
+        Of a list, the first values are shown and how many more there are, shortened to the width if one is given. """
     if isinstance(value, list):
-        value = ', '.join(value[:shown]) + (f' +{len(value) - shown}' if len(value) > shown else '') or NO_RESULT
+        more = f' +{len(value) - shown}' if len(value) > shown else ''
+        value = ', '.join(value[:shown])
+        if width is not None and len(value) + len(more) > width:
+            value = value[:max(width - len(more) - 1, 1)] + '…'
+        value = value + more or NO_RESULT
     return escape(''.join(character if character.isprintable() else ' ' for character in str(value)))
 
 
 def build_table(source, rows):
-    table = Table(title=f'Public IPs from {display(source)}',
-                  caption=f'{NO_RESULT} no data   {NOT_CHECKED} not checked')
-    for name, _, style, justify in COLUMNS:
-        table.add_column(name, style=style, justify=justify, no_wrap=name == 'IP')
+    """ Returns the table, with as many columns as the terminal has room for """
+    def cell(row, key, width=None):
+        if key.startswith('bytes_'):
+            return readable_size(row[key])
+        return display(row[key], SHOWN_PORTS if key == 'ports' else 1, width)
+
+    def fixed(column):
+        return column[1] in NO_WRAP or column[3] == 'right'
+
+    def width(column, squeezed=False, limit=None):
+        """ Returns the width of a column's content: all of it, or squeezed, the least that shows it properly """
+        name, key = column[:2]
+        texts = [cell(row, key) for row in rows]
+        content = max(map(cell_len, texts), default=0)
+        if key == 'hostnames':     # a long host name is cut off
+            content = min(content, MIN_HOSTNAME_WIDTH if squeezed else limit or content)
+        elif squeezed and not fixed(column):    # it wraps between words, and inside a long word
+            content = min(MIN_WRAP_WIDTH, max((cell_len(word) for text in texts for word in text.split()), default=0))
+        return max(content, *(cell_len(line) for line in name.split('\n')))
+
+    def room(widths):
+        """ Returns the room that is left beside columns of these widths, which also have padding and borders """
+        return console.width - 1 - sum(3 + width for width in widths)
+
+    # When the terminal is too narrow, the least important columns are left out, until the rest fits
+    columns = list(COLUMNS)
+    for importance in sorted({column[4] for column in COLUMNS} - {0}, reverse=True):
+        squeezed = importance < EXTRA_COLUMNS   # the extras are only shown if nothing has to be squeezed for them
+        if room(width(column, squeezed, GOOD_HOSTNAME_WIDTH) for column in columns) >= 0:
+            break
+        columns = [column for column in columns if column[4] != importance]
+    hidden = [column[0].replace('\n', ' ') for column in COLUMNS if column not in columns]
+    caption = f'{NO_RESULT} no data   {NOT_CHECKED} not checked'
+    if hidden:
+        caption += f'\nA wider window or --output also shows: {", ".join(hidden)}'
+
+    # The room that is left goes to the host name first, since it says the most, then to the columns
+    # that would otherwise wrap, and what is still left to a host name that is longer than most.
+    widths = {column: width(column, squeezed=True) for column in columns}
+    hostname = [column for column in columns if column[1] == 'hostnames']
+    for column, limit in [*((column, GOOD_HOSTNAME_WIDTH) for column in hostname),
+                          *((column, None) for column in sorted(columns, key=lambda column: column[4])),
+                          *((column, None) for column in hostname)]:
+        widths[column] += max(0, min(room(widths.values()), width(column, limit=limit) - widths[column]))
+
+    table = Table(title=f'Public IPs from {display(source)}', caption=caption)
+    for column in columns:
+        name, _, style, justify, _ = column
+        table.add_column(name, style=style, justify=justify, no_wrap=fixed(column), overflow='fold', width=widths[column])
     for row in rows:
-        table.add_row(*(display(row[key], SHOWN_PORTS if key == 'ports' else 1) for _, key, _, _ in COLUMNS))
+        table.add_row(*(cell(row, key, widths[column] if key == 'hostnames' else None)
+                        for column in columns for key in column[1:2]))
     return table
 
 
 def export_row(source, row):
     """ Returns a table row as a dictionary for a file, with None where there is no data """
     result = {'source': source, **row}
+    for field in ('first_seen', 'last_seen'):
+        time = datetime.datetime.fromtimestamp(row[field], datetime.timezone.utc)
+        result[field] = time.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
     for service, fields in (('ripe', LOOKUP_FIELDS[:3]), ('threatfox', LOOKUP_FIELDS[3:])):
         result[f'{service}_checked'] = any(row[field] != NOT_CHECKED for field in fields)
         for field in fields:
