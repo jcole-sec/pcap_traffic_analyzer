@@ -15,10 +15,12 @@ from rich.progress import track
 from rich.table import Table
 from scapy.error import Scapy_Exception
 from scapy.layers.inet import IP
-from scapy.utils import rdpcap
+from scapy.layers.inet6 import IPv6
+from scapy.utils import PcapReader
 
 RIPE_URL = 'https://stat.ripe.net/data/whois/data.json'
 THREATFOX_URL = 'https://threatfox-api.abuse.ch/api/v1/'
+PCAP_SUFFIXES = ('pcap', 'pcapng', '.cap')
 THREATFOX_KEY_VARIABLE = 'THREATFOX_API_KEY'
 TIMEOUT = 30        # seconds
 NO_RESULT = '-'     # the service has no data
@@ -57,7 +59,7 @@ def get_pcaps(srcdir):
     return sorted(
         os.path.join(root, name)
         for root, _, names in os.walk(srcdir)
-        for name in names if name.endswith('pcap')
+        for name in names if name.lower().endswith(PCAP_SUFFIXES)
     )
 
 
@@ -68,16 +70,18 @@ def get_ips_from_pcap(pcap):
     with open(pcap, 'rb') as file:
         compressed = file.peek(2)[:2] == b'\x1f\x8b'
         with gzip.GzipFile(fileobj=file) if compressed else file as stream:
-            for packet in rdpcap(stream):
-                if IP in packet:
-                    ips.update((packet[IP].src, packet[IP].dst))
+            # Read one packet at a time, so large files don't have to fit in memory
+            for packet in PcapReader(stream):
+                for layer in (IP, IPv6):
+                    if layer in packet:
+                        ips.update((packet[layer].src, packet[layer].dst))
     return ips
 
 
 def get_public_ips(ips):
     """ Returns a sorted list of public ips (e.g., non-RFC1918, loopback, linklocal, ...) """
     addresses = [ipaddress.ip_address(ip) for ip in ips]
-    return [str(ip) for ip in sorted(addresses) if ip.is_global and not ip.is_multicast]
+    return [str(ip) for ip in sorted(addresses, key=lambda ip: (ip.version, ip)) if ip.is_global and not ip.is_multicast]
 
 
 def request_json(service, method, url, **options):
@@ -99,17 +103,22 @@ def ripe_lookup(ip):
     """ Returns the network range, network name and country registered for an IP """
     answer = request_json('RIPE', 'GET', RIPE_URL, params={'resource': ip})
     details = {}
+    routes = {}
     try:
-        for record in answer['data']['records']:
-            for item in record:
-                # Registries differ in case, and the first record is the most specific
-                details.setdefault(item['key'].lower(), item['value'])
+        # Registries differ in case, and the first record is the most specific
+        for records, found in ((answer['data']['records'], details),
+                               (answer['data'].get('irr_records') or [], routes)):
+            for record in records:
+                for item in record:
+                    found.setdefault(item['key'].lower(), item['value'])
     except (KeyError, TypeError, AttributeError) as error:
         raise LookupFailed('RIPE sent an unexpected answer') from error
     return (
-        details.get('cidr') or details.get('inetnum') or details.get('netrange') or NO_RESULT,
-        details.get('netname') or NO_RESULT,
-        details.get('country') or NO_RESULT,
+        details.get('cidr') or details.get('inetnum') or details.get('inet6num') or details.get('netrange')
+        # RIPE has no registration for some networks, such as ARIN's IPv6 ones, but knows their route
+        or routes.get('route') or routes.get('route6') or NO_RESULT,
+        details.get('netname') or routes.get('descr') or NO_RESULT,
+        (details.get('country') or NO_RESULT).upper(),
     )
 
 
@@ -124,7 +133,10 @@ def threatfox_lookup(ip, key):
         raise LookupFailed('ThreatFox did not accept the query')
 
     # The search also finds longer addresses, such as 11.2.3.45 for 1.2.3.4
-    whole_ip = re.compile(rf'(?<![\d.]){re.escape(ip)}(?!\.?\d)')
+    if ':' in ip:
+        whole_ip = re.compile(rf'(?<![\da-f:]){re.escape(ip)}(?![\da-f:])', re.IGNORECASE)
+    else:
+        whole_ip = re.compile(rf'(?<![\d.]){re.escape(ip)}(?!\.?\d)')
     matches = [ioc for ioc in answer['data'] if whole_ip.search(str(ioc.get('ioc')))]
     if not matches:
         return NO_RESULT, NO_RESULT, NO_RESULT
