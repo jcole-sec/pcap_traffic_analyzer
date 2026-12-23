@@ -11,9 +11,14 @@ permissions:
 
 jobs:
   test:
-    name: Tests
-    runs-on: ubuntu-latest
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false # so that one failure does not hide the results of the others
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ['3.10', '3.14'] # the oldest supported version and the newest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -23,7 +28,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.10' # the oldest supported version
+          python-version: ${{ matrix.python }}
           cache: pip
 
       - name: Install dependencies
@@ -31,6 +36,7 @@ jobs:
 
       # Capture filters are checked with libpcap
       - name: Install libpcap
+        if: runner.os == 'Linux'
         run: sudo apt-get install -y --no-install-recommends libpcap0.8
 
       - name: Run tests
@@ -38,4 +44,5 @@ jobs:
 
       # In its own network namespace, so the capture sees only the test's packets
       - name: Test a real capture
+        if: runner.os == 'Linux'
         run: sudo unshare -n env "PATH=$PATH" python -m unittest discover tests -k RealCapture
