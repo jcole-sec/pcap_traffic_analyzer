@@ -538,6 +538,29 @@ class AnalyzerTest(unittest.TestCase):
         self.assertEqual(self.row(output, '8.8.8.8')['Country'], 'US')
         self.assertEqual(os.listdir(self.directory), ['a.pcap'], 'no temporary file is left')
 
+    def test_new_connections_with_the_same_ports_start_again(self):
+        old = tls_packets(client_hello('old.example.com'), sizes=[50], seq=1000)[0]
+        new = client_hello('www.example.com')
+        for distance in (1, 10, 60, -5):
+            for with_data in (True, False):
+                with self.subTest(distance=distance, with_data=with_data):
+                    first = 1000 + 1 + distance
+                    if with_data:
+                        packets = tls_packets(new, sizes=[50], seq=first)
+                        packets[0][TCP].seq -= 1
+                        packets[0][TCP].flags = 'S'
+                    else:
+                        packets = tls_packets(b'', seq=first - 1) + tls_packets(new, sizes=[50], seq=first)
+                        packets[0][TCP].flags = 'S'
+                        packets[0][TCP].remove_payload()
+                    self.assertEqual(self.hostnames(old, *packets), {'8.8.8.8': ['www.example.com']})
+
+    def test_a_repeated_opening_packet_changes_nothing(self):
+        packets = tls_packets(client_hello('www.example.com'), sizes=[50], seq=1001)
+        packets[0][TCP].seq = 1000
+        packets[0][TCP].flags = 'S'
+        self.assertEqual(self.hostnames(packets[0], packets[0], packets[1]), {'8.8.8.8': ['www.example.com']})
+
     def test_tls_messages_in_too_many_packets_are_given_up(self):
         hello = client_hello('www.example.com')
         most = pcap_analyzer.MAX_HELLO_PACKETS
