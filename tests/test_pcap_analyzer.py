@@ -171,9 +171,9 @@ class AnalyzerTest(unittest.TestCase):
         return [row['Pkts From'], row['Pkts To']]
 
     def details(self, output, ip):
-        """What the lookups found for an IP."""
+        """What the lookups found for an IP, with None for columns that are not shown."""
         row = self.row(output, ip)
-        return [row[name] for name in ('Net Range', 'Net Name', 'Country', 'Mal Score', 'Mal Type', 'Mal Alias')]
+        return [row.get(name) for name in ('Net Range', 'Net Name', 'Country', 'Mal Score', 'Mal Type', 'Mal Alias')]
 
     def test_shows_enriched_ips(self):
         self.write_pcap('a.pcap', '8.8.8.8')
@@ -535,8 +535,29 @@ class AnalyzerTest(unittest.TestCase):
         code, output = self.run_main(key=None)
         self.assertEqual(code, 0)
         self.assertIn('THREATFOX_API_KEY is not set', output)
-        self.assertEqual(self.details(output, '8.8.8.8')[2:], ['US', '?', '?', '?'])
+        self.assertEqual(self.details(output, '8.8.8.8')[2:], ['US', None, None, None], 'no columns of question marks')
         self.assertEqual(self.request.call_count, 1)
+
+    def test_no_lookup_sends_nothing(self):
+        self.write_pcap('a.pcap', '8.8.8.8', more=[dns_answer('example.com', '8.8.8.8')])
+        path = os.path.join(self.directory, 'out.json')
+        code, output = self.run_main('--no-lookup', '-o', path)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.request.call_count, 0)
+        self.assertIn('Lookups are off, so nothing is sent to RIPE or ThreatFox.', output)
+        self.assertNotIn('THREATFOX_API_KEY', output)
+        self.assertEqual(self.row(output, '8.8.8.8'), {
+            'IP': '8.8.8.8', 'Hostname': 'example.com', 'Ports': '20/tcp', 'Pkts From': '0', 'Pkts To': '1',
+            'Bytes From': '0 B', 'Bytes To': '54 B'})
+        with open(path, encoding='utf-8') as file:
+            result, = json.load(file)
+        self.assertEqual((result['hostnames'], result['ripe_checked'], result['threatfox_checked'], result['net_name']),
+                         (['example.com'], False, False, None))
+
+    def test_no_lookup_for_a_live_capture(self):
+        code, output = self.capture(FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8'))), '--no-lookup')
+        self.assertEqual((code, self.request.call_count), (0, 0))
+        self.assertEqual(self.row(output, '8.8.8.8')['Pkts To'], '1')
 
     def test_no_match_differs_from_failure(self):
         self.write_pcap('a.pcap', '8.8.8.8')
