@@ -3,10 +3,12 @@
 import argparse
 import csv
 import datetime
+import email.utils
 import functools
 import gzip
 import ipaddress
 import json
+import math
 import os
 import re
 import sys
@@ -274,10 +276,18 @@ def read_pcap(pcap):
 
 def retry_delay(response, attempt):
     """ Returns how many seconds to wait before asking a busy service again, or None if that is too long """
-    try:
-        delay = int(response.headers.get('Retry-After', ''))
-    except ValueError:
-        return 2 ** attempt
+    wanted = response.headers.get('Retry-After', '').strip()
+    if wanted.isdigit():
+        delay = int(wanted)
+    else:
+        try:
+            # The other form is a moment, such as "Wed, 23 Dec 2026 07:28:00 GMT"
+            moment = email.utils.parsedate_to_datetime(wanted)
+        except (TypeError, ValueError):
+            return 2 ** attempt     # the service did not say, or not in a form that is understood
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=datetime.timezone.utc)
+        delay = math.ceil((moment - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
     return max(delay, 1) if delay <= MAX_RETRY_DELAY else None
 
 

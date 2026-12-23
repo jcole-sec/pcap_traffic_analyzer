@@ -2,6 +2,7 @@
 
 import csv
 import datetime
+import email.utils
 import gzip
 import io
 import json
@@ -634,10 +635,22 @@ class AnalyzerTest(unittest.TestCase):
             answer = response(b'', 429)
             answer.headers['Retry-After'] = delay
             return answer
+        def moment(seconds):
+            """The time that many seconds from now, in the form HTTP uses."""
+            now = datetime.datetime.now(datetime.timezone.utc)
+            return email.utils.format_datetime(now + datetime.timedelta(seconds=seconds), usegmt=True)
         self.assertEqual(self.lookup_after(limited('7')), ('GOGL', [7], 2))
         self.assertEqual(self.lookup_after(limited('0')), ('GOGL', [1], 2))
-        self.assertEqual(self.lookup_after(limited('Wed, 23 Dec 2026 07:28:00 GMT')), ('GOGL', [1], 2))
         self.assertEqual(self.lookup_after(limited('3600')), ('?', [], 1), 'too long to wait')
+        # A service may also say when to come back
+        name, waits, requests_made = self.lookup_after(limited(moment(8)))
+        self.assertEqual((name, requests_made), ('GOGL', 2))
+        self.assertIn(waits, ([7], [8]), 'the moment has whole seconds, so up to one less')
+        self.assertEqual(self.lookup_after(limited(moment(-60))), ('GOGL', [1], 2), 'a moment that has passed')
+        self.assertEqual(self.lookup_after(limited(moment(3600))), ('?', [], 1), 'too long to wait')
+        self.assertEqual(self.lookup_after(limited('Wed, 23 Dec 2026 07:28:00')), ('GOGL', [1], 2), 'no time zone means UTC')
+        for unclear in ('soon', '-5', '1.5', ''):
+            self.assertEqual(self.lookup_after(limited(unclear)), ('GOGL', [1], 2), unclear)
 
     def test_lasting_failures_are_not_asked_again(self):
         for failure in (response(b'', 404), response(b'', 401), requests.Timeout(), requests.ConnectTimeout()):
