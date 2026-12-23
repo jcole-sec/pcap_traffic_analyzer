@@ -1,5 +1,6 @@
 """Run with: python -m unittest discover tests"""
 
+import contextlib
 import csv
 import datetime
 import email.utils
@@ -7,8 +8,10 @@ import gzip
 import io
 import json
 import os
+import random
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -23,6 +26,7 @@ from scapy.layers.dns import DNS, DNSQR, DNSRR
 from scapy.layers.inet import ICMP, IP, TCP, UDP
 from scapy.layers.inet6 import IPv6
 from scapy.layers.l2 import ARP, Ether
+from scapy.packet import Raw
 from scapy.utils import wrpcap, wrpcapng
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -103,6 +107,26 @@ class FakeSniffer:
         self.stop_time = time.monotonic()
         self.stopped.set()
         self.thread.join()
+
+
+def client_hello(name):
+    """The first message of a real TLS connection to a server, as Python sends it."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    connection = ssl.create_default_context().wrap_bio(incoming, outgoing, server_hostname=name)
+    with contextlib.suppress(ssl.SSLWantReadError):
+        connection.do_handshake()
+    return outgoing.read()
+
+
+def tls_packets(data, ip='8.8.8.8', sizes=(), seq=2 ** 32 - 10, port=50000):
+    """The packets that send the data to a server. The sizes say where it is split."""
+    layer, source = (IPv6, '2001:db8::5') if ':' in ip else (IP, '192.168.1.5')
+    packets = []
+    for size in (*sizes, len(data)):
+        piece, data = data[:size], data[size:]
+        packets.append(LINK / layer(src=source, dst=ip) / TCP(sport=port, dport=443, seq=seq, flags='PA') / Raw(piece))
+        seq = (seq + len(piece)) % 2 ** 32
+    return packets
 
 
 def ioc(value, confidence=50, **details):
@@ -371,6 +395,42 @@ class AnalyzerTest(unittest.TestCase):
                          ['example.com +1', 'example.com', '-'])
         saved = {result['ip']: result['hostnames'] for result in self.export('out.csv')}
         self.assertEqual(saved['8.8.8.8'], 'example.com other.example')
+
+    def hostnames(self, *packets):
+        """The host names found in a pcap with these packets, by IP."""
+        self.write_pcap('names.pcap', more=packets)
+        traffic = pcap_analyzer.read_pcap(os.path.join(self.directory, 'names.pcap'))
+        self.assertLessEqual(len(traffic.hellos), pcap_analyzer.MAX_HELLOS)
+        return {row['ip']: row['hostnames'] for row in traffic.rows()}
+
+    def test_shows_the_server_names_of_tls_connections(self):
+        hello = client_hello('www.Example.com')
+        for ip in ('8.8.8.8', '2001:4860:4860::8888'):
+            for sizes in ((), (6,), (100,), (len(hello) - 1,), (50, 60, 70)):
+                with self.subTest(ip=ip, sizes=sizes):
+                    self.assertEqual(self.hostnames(*tls_packets(hello, ip, sizes)), {ip: ['www.example.com']})
+
+    def test_split_server_names_survive_repeated_and_mixed_packets(self):
+        first = tls_packets(client_hello('first.example'), sizes=(60,), port=50001)
+        second = tls_packets(client_hello('second.example'), '1.1.1.1', sizes=(60,), port=50001)
+        packets = [first[0], second[0], first[0], first[0], second[1], second[1], first[1]]
+        self.assertEqual(self.hostnames(*packets), {'8.8.8.8': ['first.example'], '1.1.1.1': ['second.example']})
+
+    def test_damaged_tls_messages_are_ignored(self):
+        hello = client_hello('www.example.com')
+        generator = random.Random(1)
+        packets = [packet for size in range(0, len(hello), 7) for packet in tls_packets(hello[:size], port=1000 + size)]
+        for number in range(300):
+            damaged = bytearray(hello)
+            for position in generator.sample(range(5, len(hello)), 5):
+                damaged[position] = generator.randrange(256)
+            packets += tls_packets(bytes(damaged), port=10000 + number)
+        names = self.hostnames(*packets)['8.8.8.8']
+        self.assertLessEqual(len(names), pcap_analyzer.MAX_HOSTNAMES)
+        self.assertTrue(all(name.isascii() and name.isprintable() for name in names), names)
+
+    def test_tls_to_a_private_server_is_not_collected(self):
+        self.assertEqual(self.hostnames(*tls_packets(client_hello('intern.example'), '192.168.1.9')), {})
 
     def test_hostnames_are_limited_and_cleaned(self):
         self.write_pcap('a.pcap', '8.8.8.8', '9.9.9.9', more=[
