@@ -293,6 +293,26 @@ class AnalyzerTest(unittest.TestCase):
         return [LINK / ARP()] + [
             LINK / (IPv6(src=src, dst=dst) if ':' in dst else IP(src=src, dst=dst)) / TCP() for src, dst in pairs]
 
+    def test_long_hostname_leaves_room_for_the_other_columns(self):
+        long_name = '.'.join(['a' * 60] * 4)
+        ip = '2606:4700:4700:1235:5678:9abd:def0:1111'
+        pcap = self.write_pcap('a.pcap', ip, '8.8.8.8', more=[
+            dns_answer(long_name, ip), dns_answer('second.example', ip), dns_answer('short.example', '8.8.8.8')])
+        for width in (100, 140, 200, 400):
+            with self.subTest(width=width), mock.patch.object(pcap_analyzer, 'console', Console(file=io.StringIO(), width=width)):
+                pcap_analyzer.console.print(pcap_analyzer.build_table('test', [
+                    {**row, **dict.fromkeys(pcap_analyzer.LOOKUP_FIELDS, '-')} for row in pcap_analyzer.read_pcap(pcap).rows()]))
+                output = pcap_analyzer.console.file.getvalue()
+                self.assertLessEqual(max(len(line) for line in output.splitlines()), width)
+                row = self.row(output, ip)
+                self.assertEqual((row['IP'], row['Pkts To']), (ip, '1'), 'the other columns are not cut off')
+                shown = row['Hostname']
+                self.assertEqual(shown, long_name + ' +1' if width == 400 else long_name[:len(shown) - 4] + '… +1')
+                self.assertGreaterEqual(len(shown), 18)
+                self.assertEqual(self.row(output, '8.8.8.8')['Hostname'], 'short.example')
+        saved = {result['ip']: result['hostnames'] for result in self.export('out.json')}
+        self.assertEqual(saved[ip], [long_name, 'second.example'], 'saved files keep the whole name')
+
     def test_shows_the_hostnames_that_were_looked_up(self):
         self.write_pcap('a.pcap', '8.8.8.8', '2620:fe::fe', '1.1.1.1', '9.9.9.9', more=[
             dns_answer('Example.COM', '8.8.8.8', '2620:fe::fe', '192.168.1.9', alias='cdn.example.net'),

@@ -16,6 +16,7 @@ import zlib
 from collections import Counter
 
 import requests
+from rich.cells import cell_len
 from rich.console import Console
 from rich.live import Live
 from rich.markup import escape
@@ -38,6 +39,7 @@ FORMULA_STARTS = tuple('=+-@＝＋－＠')     # including the full-width forms
 LIVE_ROWS = 20      # IPs shown while capturing; the final table has all of them
 MAX_HOSTNAMES = 5   # host names kept for each IP
 MAX_PORTS = 50      # ports kept for each IP
+MIN_HOSTNAME_WIDTH = 18
 SHOWN_PORTS = 3     # ports of each IP in the table
 LOOKUP_FIELDS = ('net_range', 'net_name', 'country', 'mal_score', 'mal_type', 'mal_alias')
 EXPORT_FIELDS = ('source', 'ip', 'hostnames', 'ports', 'packets_from', 'packets_to', 'bytes_from', 'bytes_to',
@@ -363,10 +365,15 @@ def readable_size(size):
     return f'{size:.0f} {unit}' if unit == 'B' or size >= 100 else f'{size:.1f} {unit}'
 
 
-def display(value, shown=1):
-    """ Returns a value as text for the table, without characters that could change the terminal """
+def display(value, shown=1, width=None):
+    """ Returns a value as text for the table, without characters that could change the terminal.
+        Of a list, the first values are shown and how many more there are, shortened to the width if one is given. """
     if isinstance(value, list):
-        value = ', '.join(value[:shown]) + (f' +{len(value) - shown}' if len(value) > shown else '') or NO_RESULT
+        more = f' +{len(value) - shown}' if len(value) > shown else ''
+        value = ', '.join(value[:shown])
+        if width is not None and len(value) + len(more) > width:
+            value = value[:max(width - len(more) - 1, 1)] + '…'
+        value = value + more or NO_RESULT
     return escape(''.join(character if character.isprintable() else ' ' for character in str(value)))
 
 
@@ -377,15 +384,24 @@ def build_table(source, rows):
     caption = f'{NO_RESULT} no data   {NOT_CHECKED} not checked'
     if hidden:
         caption += f'\nA wider window or --output also shows: {", ".join(hidden)}'
+
+    def cell(row, key, width=None):
+        if key.startswith('bytes_'):
+            return readable_size(row[key])
+        return display(row[key], SHOWN_PORTS if key == 'ports' else 1, width)
+
+    # A long host name gets the room that the other columns leave, so that it cannot squeeze them.
+    # Each column also takes 3 characters for its padding and border.
+    others = sum(3 + max(cell_len(text) for text in [*name.split('\n'), *(cell(row, key) for row in rows)])
+                 for name, key, *_ in columns if key != 'hostnames')
+    hostname_width = max(MIN_HOSTNAME_WIDTH, console.width - 4 - others)
     table = Table(title=f'Public IPs from {display(source)}', caption=caption)
     for name, key, style, justify, _ in columns:
         # The host name gets room first, since it says the most
-        table.add_column(name, style=style, justify=justify, min_width=18 if key == 'hostnames' else None,
+        table.add_column(name, style=style, justify=justify, min_width=MIN_HOSTNAME_WIDTH if key == 'hostnames' else None,
                          no_wrap=key in ('ip', 'hostnames', 'country') or justify == 'right')
     for row in rows:
-        table.add_row(*(
-            readable_size(row[key]) if key.startswith('bytes_') else display(row[key], SHOWN_PORTS if key == 'ports' else 1)
-            for _, key, _, _, _ in columns))
+        table.add_row(*(cell(row, key, hostname_width if key == 'hostnames' else None) for _, key, *_ in columns))
     return table
 
 
