@@ -343,14 +343,15 @@ class Traffic:
         data = tcp.payload.original or bytes(tcp.payload)
         if not data:
             return
+        sequence = tcp.seq + bool(tcp.flags & 2)    # the SYN flag takes one number, before any data
         connection = ip.src, tcp.sport, ip.dst, tcp.dport
         first, pieces = self.hellos.get(connection, (None, None))
-        position = 0 if first is None else (tcp.seq - first) % 2 ** 32
+        position = 0 if first is None else (sequence - first) % 2 ** 32
         if first is None or position > MAX_HELLO_SIZE:
             # The packet may end anywhere, even after the first byte
             if data[:2] != b'\x16\x03'[:len(data)] or not public_address(ip.dst):
                 return      # not the start of a TLS connection to a public IP
-            first, pieces, position = tcp.seq, {}, 0
+            first, pieces, position = sequence, {}, 0
         pieces[position] = max(data, pieces.get(position, b''), key=len)
 
         start = b''
