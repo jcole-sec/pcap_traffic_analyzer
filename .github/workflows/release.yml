@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version change (none releases the version already in the source)
+        type: choice
+        options: [none, patch, minor, major]
+        default: patch
+      dry_run:
+        description: Test and verify only, without publishing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Test and package
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(sed -n "s/^__version__ = '\([0-9.]*\)'.*$/\1/p" pcap_analyzer.py)
+          [[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo "::error::Unexpected version '$current'"; exit 1; }
+          major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+          case "$BUMP" in
+            none) version=$current ;;
+            patch) version=$major.$minor.$((patch + 1)) ;;
+            minor) version=$major.$((minor + 1)).0 ;;
+            major) version=$((major + 1)).0.0 ;;
+            *) echo "::error::Unknown bump '$BUMP'"; exit 1 ;;
+          esac
+          sed -i "s/^__version__ = '[0-9.]*'/__version__ = '$version'/" pcap_analyzer.py
+          tagged=$(git ls-remote --tags origin "refs/tags/v$version" | cut -f1)
+          if [ -n "$tagged" ]; then
+            # An earlier run may have pushed the tag and then failed to create the release.
+            # Running again with "none" on that same commit finishes it.
+            if [ "$BUMP" = none ] && [ "$tagged" = "$(git rev-parse HEAD)" ] \
+                && ! gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              echo "The tag v$version exists without a release. This run finishes that release." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::v$version already exists. Choose patch, minor or major."
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: **$version** (bump: $BUMP)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10' # the oldest supported version
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get install -y --no-install-recommends libpcap0.8
+          pip install -r requirements.txt
+
+      - name: Test and verify version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python -m unittest discover tests
+          sudo unshare -n env "PATH=$PATH" python -m unittest discover tests -k RealCapture
+          test "$(python pcap_analyzer.py --version)" = "pcap_analyzer.py $VERSION"
+
+      - name: Package
+        run: |
+          mkdir dist
+          cp pcap_analyzer.py requirements.txt dist/
+          cd dist && sha256sum pcap_analyzer.py requirements.txt | tee SHA256SUMS
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download package
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Verify checksums
+        working-directory: dist
+        run: sha256sum --check SHA256SUMS
+
+      # The push is rejected if main has moved since the tests started, so the tag
+      # always points at the source that was tested
+      - name: Commit version and push tag
+        env:
+          AUTHOR: ${{ github.actor }}
+          AUTHOR_ID: ${{ github.actor_id }}
+        run: |
+          git config user.name "$AUTHOR"
+          git config user.email "$AUTHOR_ID+$AUTHOR@users.noreply.github.com"
+          cp dist/pcap_analyzer.py pcap_analyzer.py
+          git add pcap_analyzer.py
+          git diff --cached --quiet || git commit -m "Release v$VERSION"
+          git rev-parse --quiet --verify "refs/tags/v$VERSION" > /dev/null || git tag "v$VERSION"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" dist/pcap_analyzer.py dist/requirements.txt dist/SHA256SUMS \
+            --verify-tag --title "v$VERSION" --generate-notes

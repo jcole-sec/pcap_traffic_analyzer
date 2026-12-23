@@ -30,6 +30,8 @@ from scapy.layers.inet import IP, TCP, UDP
 from scapy.layers.inet6 import IPv6
 from scapy.utils import PcapReader
 
+__version__ = '1.0.0'   # the release workflow reads and changes this line
+
 RIPE_URL = 'https://stat.ripe.net/data/whois/data.json'
 THREATFOX_URL = 'https://threatfox-api.abuse.ch/api/v1/'
 PCAP_SUFFIXES = ('pcap', 'pcapng', '.cap')
@@ -143,6 +145,7 @@ def parse_arguments(argv=None):
         '-o', '--output', metavar='FILE',
         help='Also save the results to a .csv or .json file.\nAn existing file is replaced.',
     )
+    parser.add_argument('--version', action='version', version=f'pcap_analyzer.py {__version__}')
     args = parser.parse_args(argv)
     if args.interface is None:
         if args.duration is not None or args.count is not None or args.filter is not None:
