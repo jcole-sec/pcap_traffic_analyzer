@@ -102,7 +102,7 @@ options:
                         Capture live traffic from this network interface instead,
                         until Ctrl+C is pressed. Needs administrator or root rights.
   --list-interfaces     Show the network interfaces that can be captured from.
-  --duration SECONDS    With --interface: stop after about this many seconds.
+  --duration SECONDS    With --interface: stop after this many seconds.
   --count PACKETS       With --interface: stop after this many packets.
   -o FILE, --output FILE
                         Also save the results to a .csv or .json file.

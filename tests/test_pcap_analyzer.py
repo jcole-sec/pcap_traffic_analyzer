@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -63,6 +64,7 @@ class FakeSniffer:
     def stop(self):
         if not self.thread.is_alive():
             raise Scapy_Exception('Not running')
+        self.stop_time = time.monotonic()
         self.stopped.set()
         self.thread.join()
 
@@ -79,6 +81,7 @@ class AnalyzerTest(unittest.TestCase):
         self.directory = directory.name
         self.ripe = response(RIPE)
         self.threatfox = response({'query_status': 'no_result', 'data': 'Your search did not yield any results'})
+        self.delay = 0  # seconds each lookup takes
         self.output = io.StringIO()
         console = Console(file=self.output, width=200)
         environment = {name: value for name, value in os.environ.items() if name != 'THREATFOX_API_KEY'}
@@ -92,6 +95,7 @@ class AnalyzerTest(unittest.TestCase):
 
     def answer(self, method, url, **options):
         self.assertGreater(options['timeout'], 0)
+        time.sleep(self.delay)
         result = self.ripe if url == pcap_analyzer.RIPE_URL else self.threatfox
         if isinstance(result, Exception):
             raise result
@@ -272,6 +276,15 @@ class AnalyzerTest(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertTrue(sniffer.stopped.is_set())
         self.assertEqual(self.cells(output, '9.9.9.9')[2], '1')
+
+    def test_slow_lookups_do_not_extend_the_capture(self):
+        sniffer = FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8')))
+        self.delay = 0.6
+        started = time.monotonic()
+        code, output = self.capture(sniffer, '--duration', '0.2', interrupt=False)
+        self.assertEqual(code, 0, output)
+        self.assertLess(sniffer.stop_time - started, 0.6, 'the capture ran until the lookup finished')
+        self.assertEqual(self.cells(output, '8.8.8.8')[2:5], ['1', '8.8.8.0/24', 'GOGL'])
 
     def test_live_capture_without_rights(self):
         code, output = self.capture(FakeSniffer(error=PermissionError(1, 'Operation not permitted')))

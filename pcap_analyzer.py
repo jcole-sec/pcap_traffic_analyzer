@@ -80,7 +80,7 @@ def parse_arguments(argv=None):
     )
     parser.add_argument(
         '--duration', metavar='SECONDS', type=positive(float),
-        help='With --interface: stop after about this many seconds.',
+        help='With --interface: stop after this many seconds.',
     )
     parser.add_argument(
         '--count', metavar='PACKETS', type=positive(int),
@@ -358,7 +358,22 @@ def capture_live(args):
     enricher = make_enricher()
     source = f'live capture on {args.interface}'
     console.print(f'\\[*] Capturing on {escape(args.interface)}. Press Ctrl+C to stop.\n')
+    stopping = threading.Lock()
+
+    def stop():
+        with stopping:
+            if sniffer.thread.is_alive():
+                try:
+                    sniffer.stop()
+                except Scapy_Exception:
+                    pass  # it stopped by itself in the meantime
+
+    # A timer ends the capture on time, even while a lookup is waiting for an answer
     end = None if args.duration is None else time.monotonic() + args.duration
+    timer = threading.Timer(args.duration or 0, stop)
+    timer.daemon = True
+    if end is not None:
+        timer.start()
     try:
         with Live(console=console, auto_refresh=False, transient=True) as live:
             while sniffer.thread.is_alive() and (end is None or time.monotonic() < end):
@@ -372,11 +387,8 @@ def capture_live(args):
     except KeyboardInterrupt:
         pass
     finally:
-        if sniffer.thread.is_alive():
-            try:
-                sniffer.stop()
-            except Scapy_Exception:
-                pass  # it stopped by itself in the meantime
+        timer.cancel()
+        stop()
 
     code = 0
     if sniffer.exception is not None:
