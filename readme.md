@@ -29,6 +29,7 @@ flowchart LR
     D -->|if an API key is set| F[ThreatFox:<br>malware details]
     E --> G[Results table<br>per pcap]
     F --> G
+    G -->|with --output| H[CSV or JSON file]
 ```
 
 Script steps:
@@ -82,7 +83,7 @@ $env:THREATFOX_API_KEY = "<your key>"      # PowerShell
 
 
 ```
-usage: pcap_analyzer.py [-h] [-d DIRECTORY]
+usage: pcap_analyzer.py [-h] [-d DIRECTORY] [-o FILE]
 
 pcap_analyzer.py is a script that will:
     * recurse through a provided directory to identify pcaps,
@@ -94,12 +95,23 @@ options:
   -d DIRECTORY, --directory DIRECTORY
                         The directory path to scan for pcap files.
                         Default value: [current directory]
+  -o FILE, --output FILE
+                        Also save the results to a .csv or .json file.
+                        An existing file is replaced.
 
 Set THREATFOX_API_KEY to check the IPs against ThreatFox.
 A free key is available from https://auth.abuse.ch/
 ```
 
-The exit code is 0, or 1 if a pcap could not be read (the others are still processed).
+Save the results of all pcaps to one file:
+
+```
+python3 pcap_analyzer.py -d samples/ -o results.csv
+```
+
+Values are empty (`null` in JSON) where there is no data. `ripe_checked` and `threatfox_checked` are false where the lookup failed or was skipped. In CSV files, text that a spreadsheet could run as a formula starts with a `'`.
+
+The exit code is 0, or 1 if a pcap could not be read (the others are still processed) or the results could not be saved.
 
 Run the tests, which need no network access or key:
 
