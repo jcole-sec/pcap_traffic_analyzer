@@ -56,6 +56,8 @@ Data returned includes:
 
 A narrow terminal window shows fewer columns, so that those it shows are never cut off. The network range and the byte counts are left out first, then the ports and packet counts, and the lookup results last. The line below the table names the hidden columns. A very long host name is shortened with `…`. Files saved with `--output` always have everything.
 
+If a service is busy or the connection drops, the lookup is tried up to two more times. A service that keeps failing gets one try per IP until it answers again.
+
 In the table, `-` means the service has no data for the IP. `?` means the IP was not checked, because the lookup failed or no ThreatFox key is set, so it is **not** a sign that the IP is clean.
 
 The public IPs found are sent to RIPE and, if a key is set, to ThreatFox. Nothing else from the pcaps leaves your computer. With `--no-lookup`, nothing is sent at all: the table then shows the host names, ports and counts, which come from the traffic itself. This also works without an internet connection.

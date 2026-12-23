@@ -2,6 +2,7 @@
 
 import csv
 import datetime
+import email.utils
 import gzip
 import io
 import json
@@ -117,6 +118,9 @@ class AnalyzerTest(unittest.TestCase):
                       mock.patch.dict(os.environ, environment, clear=True)):
             patch.start()
             self.addCleanup(patch.stop)
+        patch = mock.patch.object(pcap_analyzer, 'pause')  # so retries don't slow the tests down
+        self.pause = patch.start()
+        self.addCleanup(patch.stop)
         patch = mock.patch('requests.request', side_effect=self.answer)
         self.request = patch.start()
         self.addCleanup(patch.stop)
@@ -125,6 +129,8 @@ class AnalyzerTest(unittest.TestCase):
         self.assertGreater(options['timeout'], 0)
         time.sleep(self.delay)
         result = self.ripe if url == pcap_analyzer.RIPE_URL else self.threatfox
+        if isinstance(result, list):    # one answer after the other, then the last one again
+            result = result.pop(0) if len(result) > 1 else result[0]
         if isinstance(result, Exception):
             raise result
         return result
@@ -591,6 +597,70 @@ class AnalyzerTest(unittest.TestCase):
                 self.write_pcap('a.pcap', '8.8.8.8')
                 self.ripe = answer
                 self.assertEqual(self.details(self.run_main()[1], '8.8.8.8')[:3], [expected] * 3)
+
+    def lookup_after(self, *failures):
+        """Look up an IP when RIPE first fails in the given ways. Returns the network name and the waits."""
+        self.output.seek(0)
+        self.output.truncate()
+        self.request.reset_mock()
+        self.pause.reset_mock()
+        self.write_pcap('a.pcap', '8.8.8.8')
+        self.ripe = [*failures, response(RIPE)]
+        name = self.details(self.run_main(key=None)[1], '8.8.8.8')[1]
+        return name, [call.args[0] for call in self.pause.call_args_list], self.request.call_count
+
+    def test_busy_services_are_asked_again(self):
+        busy = response(b'busy', 503)
+        self.assertEqual(self.lookup_after(busy), ('GOGL', [1], 2))
+        self.assertEqual(self.lookup_after(busy, response(b'', 502)), ('GOGL', [1, 2], 3))
+        self.assertEqual(self.lookup_after(requests.ConnectionError()), ('GOGL', [1], 2))
+        cut_off = requests.exceptions.ChunkedEncodingError('Connection broken: IncompleteRead')
+        self.assertEqual(self.lookup_after(cut_off), ('GOGL', [1], 2), 'the answer broke off in the middle')
+        self.assertEqual(self.lookup_after(cut_off, cut_off, cut_off), ('?', [1, 2], 3))
+        self.assertEqual(self.lookup_after(busy, busy, busy), ('?', [1, 2], 3))
+        self.assertIn('RIPE answered with HTTP 503', self.output.getvalue())
+        connection = requests.ConnectionError()
+        self.assertEqual(self.lookup_after(connection, connection, connection), ('?', [1, 2], 3))
+
+    def test_failing_service_is_asked_once_per_ip_until_it_answers(self):
+        ips = ['8.8.8.8', '8.8.4.4', '1.1.1.1', '9.9.9.9']
+        self.write_pcap('a.pcap', *ips)
+        busy = response(b'', 503)
+        # First IP: three tries. Second: one. Third: one, with an answer. Fourth: retries are back.
+        self.ripe = [busy, busy, busy, busy, response(RIPE), busy, response(RIPE)]
+        output = self.run_main(key=None)[1]
+        self.assertEqual(self.request.call_count, 7)
+        self.assertEqual([call.args[0] for call in self.pause.call_args_list], [1, 2, 1])
+        self.assertEqual(sorted(self.details(output, ip)[1] for ip in ips), ['?', '?', 'GOGL', 'GOGL'])
+
+    def test_waits_as_long_as_the_service_asks(self):
+        def limited(delay):
+            answer = response(b'', 429)
+            answer.headers['Retry-After'] = delay
+            return answer
+        def moment(seconds):
+            """The time that many seconds from now, in the form HTTP uses."""
+            now = datetime.datetime.now(datetime.timezone.utc)
+            return email.utils.format_datetime(now + datetime.timedelta(seconds=seconds), usegmt=True)
+        self.assertEqual(self.lookup_after(limited('7')), ('GOGL', [7], 2))
+        self.assertEqual(self.lookup_after(limited('0')), ('GOGL', [1], 2))
+        self.assertEqual(self.lookup_after(limited('3600')), ('?', [], 1), 'too long to wait')
+        # A service may also say when to come back
+        name, waits, requests_made = self.lookup_after(limited(moment(8)))
+        self.assertEqual((name, requests_made), ('GOGL', 2))
+        self.assertIn(waits, ([7], [8]), 'the moment has whole seconds, so up to one less')
+        self.assertEqual(self.lookup_after(limited(moment(-60))), ('GOGL', [1], 2), 'a moment that has passed')
+        self.assertEqual(self.lookup_after(limited(moment(3600))), ('?', [], 1), 'too long to wait')
+        self.assertEqual(self.lookup_after(limited('Wed, 23 Dec 2026 07:28:00')), ('GOGL', [1], 2), 'no time zone means UTC')
+        self.assertEqual(self.lookup_after(limited('0007')), ('GOGL', [7], 2))
+        self.assertEqual(self.lookup_after(limited('9' * 5000)), ('?', [], 1), 'more digits than can be a number')
+        for unclear in ('soon', '-5', '1.5', '', 'Sat, 01 Jan 0001 00:00:00 +2359' + '9' * 30,
+                        '\u00b2', '\u0663'):  # the last two are digits, but not 0 to 9
+            self.assertEqual(self.lookup_after(limited(unclear)), ('GOGL', [1], 2), unclear)
+
+    def test_lasting_failures_are_not_asked_again(self):
+        for failure in (response(b'', 404), response(b'', 401), requests.Timeout(), requests.ConnectTimeout()):
+            self.assertEqual(self.lookup_after(failure), ('?', [], 1))
 
     def test_threatfox_ignores_longer_addresses(self):
         self.threatfox = response({'query_status': 'ok', 'data': [
