@@ -438,6 +438,13 @@ class AnalyzerTest(unittest.TestCase):
         again = tls_packets(hello, sizes=(25,))
         self.assertEqual(self.hostnames(packets[0], packets[2], *again), {'8.8.8.8': ['www.example.com']})
 
+    def test_server_name_that_starts_in_the_opening_packet(self):
+        # TCP Fast Open: the SYN flag takes the sequence number before the data
+        first, second = tls_packets(client_hello('www.example.com'), sizes=(60,))
+        first[TCP].flags = 'S'
+        first[TCP].seq -= 1
+        self.assertEqual(self.hostnames(first, second), {'8.8.8.8': ['www.example.com']})
+
     def test_reused_connection_after_an_unfinished_message(self):
         unfinished = tls_packets(client_hello('old.example'), sizes=(60,))[0]
         new = tls_packets(client_hello('new.example'), sizes=(60,), seq=2 ** 31)
