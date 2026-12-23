@@ -78,7 +78,7 @@ The public IPs found are sent to RIPE and, if a key is set, to ThreatFox. Nothin
 pip3 install -r requirements.txt
 ```
 
-Requires Python 3.10 or later.
+Requires Python 3.10 or later. The tests run on Linux, Windows and macOS, each with Python 3.10 and 3.14.
 
 Instead of cloning the repository, you can download `pcap_analyzer.py` and `requirements.txt` from the [latest release](https://github.com/jcole-sec/pcap_traffic_analyzer/releases/latest). Each release also has a `SHA256SUMS` file to check the downloads with:
 
