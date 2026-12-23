@@ -24,7 +24,7 @@ Anticipated users include:
 flowchart LR
     A[Directory] -->|search recursively| B[Capture files]
     I[Network interface] -->|live capture| C
-    B -->|Scapy| C[Source and<br>destination IPs<br>with packet counts]
+    B -->|Scapy| C[Source and<br>destination IPs<br>with packet counts<br>and host names]
     C -->|remove duplicates,<br>private and reserved| D[Public IPs]
     D --> E[RIPE:<br>network and country]
     D -->|if an API key is set| F[ThreatFox:<br>malware details]
@@ -43,6 +43,7 @@ Script steps:
 
 Data returned includes:
 - Public IP Address, with the busiest first
+- Host name the IP was looked up under, taken from the DNS answers in the capture (`+1` means there are more; files saved with `--output` list up to five)
 - Number of packets sent from and to that IP
 - Network Range of associated IP (RIPE data)
 - Network name (RIPE data)

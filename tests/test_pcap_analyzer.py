@@ -17,7 +17,8 @@ from unittest import mock
 import requests
 from rich.console import Console
 from scapy.error import Scapy_Exception
-from scapy.layers.inet import IP, TCP
+from scapy.layers.dns import DNS, DNSQR, DNSRR
+from scapy.layers.inet import IP, TCP, UDP
 from scapy.layers.inet6 import IPv6
 from scapy.layers.l2 import ARP, Ether
 from scapy.utils import wrpcap, wrpcapng
@@ -38,24 +39,50 @@ def response(body, status=200):
     return result
 
 
+LINK = Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02')  # without it, Scapy asks the network for addresses
+
+
+def dns_answer(name, *addresses, alias=None):
+    """A DNS response saying that the name, or its alias, has these addresses."""
+    records = [DNSRR(rrname=name, type='CNAME', rdata=alias)] if alias else []
+    records += [DNSRR(rrname=alias or name, type='AAAA' if ':' in address else 'A', rdata=address)
+                for address in addresses]
+    return (LINK / IP(src='192.168.1.1', dst='192.168.1.5') / UDP(sport=53, dport=40000)
+            / DNS(qr=1, qd=DNSQR(qname=name), an=records))
+
+
+class SnifferThread(threading.Thread):
+    """When the program waits for the capture, presses Ctrl+C once the packets have arrived."""
+
+    def join(self, timeout=None):
+        sniffer = self.sniffer
+        if timeout is None or not sniffer.interrupt:
+            return super().join(timeout)
+        if sniffer.delivered.wait(timeout):
+            sniffer.interrupt = False
+            raise KeyboardInterrupt
+
+
 class FakeSniffer:
     """Delivers packets like Scapy's AsyncSniffer, then waits to be stopped or fails."""
 
     def __init__(self, packets=(), error=None, stops_itself=False):
         self.packets, self.exception, self.stops_itself = packets, None, stops_itself
-        self.error, self.stopped = error, threading.Event()
+        self.error, self.stopped, self.delivered, self.interrupt = error, threading.Event(), threading.Event(), False
 
     def start(self, interface, on_packet, count):
         if interface == 'missing0':
             raise pcap_analyzer.UnknownInterface(interface)
         self.arguments = (interface, count)
-        self.thread = threading.Thread(target=self.run, args=(on_packet,), daemon=True)
+        self.thread = SnifferThread(target=self.run, args=(on_packet,), daemon=True)
+        self.thread.sniffer = self
         self.thread.start()
         return self
 
     def run(self, on_packet):
         for packet in self.packets:
             on_packet(packet)
+        self.delivered.set()
         if self.error:
             self.exception = self.error
         elif not self.stops_itself:
@@ -83,7 +110,7 @@ class AnalyzerTest(unittest.TestCase):
         self.threatfox = response({'query_status': 'no_result', 'data': 'Your search did not yield any results'})
         self.delay = 0  # seconds each lookup takes
         self.output = io.StringIO()
-        console = Console(file=self.output, width=200)
+        console = Console(file=self.output, width=300)
         environment = {name: value for name, value in os.environ.items() if name != 'THREATFOX_API_KEY'}
         for patch in (mock.patch.object(pcap_analyzer, 'console', console),
                       mock.patch.dict(os.environ, environment, clear=True)):
@@ -101,14 +128,13 @@ class AnalyzerTest(unittest.TestCase):
             raise result
         return result
 
-    def write_pcap(self, name, *ips):
+    def write_pcap(self, name, *ips, more=()):
+        """Write a pcap with a packet to each IP, followed by more packets."""
         path = os.path.join(self.directory, name)
         write = wrpcapng if name.endswith('ng') else wrpcap
-        # Without explicit MAC addresses, Scapy would ask the local network for them
-        link = Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02')
-        write(path, [link / ARP()] + [
-            link / (IPv6(src='fe80::1', dst=ip) if ':' in ip else IP(src='192.168.1.5', dst=ip)) / TCP()
-            for ip in ips])
+        write(path, [LINK / ARP()] + [
+            LINK / (IPv6(src='fe80::1', dst=ip) if ':' in ip else IP(src='192.168.1.5', dst=ip)) / TCP()
+            for ip in ips] + list(more))
         return path
 
     def run_main(self, *args, key=KEY, directory=True):
@@ -117,46 +143,58 @@ class AnalyzerTest(unittest.TestCase):
         code = pcap_analyzer.main([*(['-d', self.directory] if directory else []), *args])
         return code, self.output.getvalue()
 
-    def cells(self, output, ip):
-        line = next(line for line in output.splitlines() if f' {ip} ' in line)
-        return [cell.strip() for cell in line.strip('│').split('│')]
-
     def row(self, output, ip):
-        """The cells for an IP, without the packet counts."""
-        ip, _, _, *details = self.cells(output, ip)
-        return [ip, *details]
+        """The table cells for an IP, by column heading."""
+        rows = self.rows(output)
+        return dict(zip(rows[0], next(row for row in rows if row[0] == ip)))
+
+    def rows(self, output):
+        """The cells of every table line, starting with the headings. The lines differ between terminals."""
+        lines = [line.replace('┃', '│') for line in output.splitlines()]
+        return [[cell.strip() for cell in line.strip('│').split('│')] for line in lines if line.startswith('│ ')]
+
+    def counts(self, output, ip):
+        row = self.row(output, ip)
+        return [row['Pkts From'], row['Pkts To']]
+
+    def details(self, output, ip):
+        """What the lookups found for an IP."""
+        row = self.row(output, ip)
+        return [row[name] for name in ('Net Range', 'Net Name', 'Country', 'Mal Score', 'Mal Type', 'Mal Alias')]
 
     def test_shows_enriched_ips(self):
         self.write_pcap('a.pcap', '8.8.8.8')
         self.threatfox = response({'query_status': 'ok', 'data': [ioc('8.8.8.8:443', 75)]})
         code, output = self.run_main()
         self.assertEqual(code, 0)
-        self.assertEqual(self.row(output, '8.8.8.8'),
-                         ['8.8.8.8', '8.8.8.0/24', 'GOGL', 'US', '75', 'botnet_cc', 'BokBot,IceID'])
+        self.assertEqual(self.row(output, '8.8.8.8'), {
+            'IP': '8.8.8.8', 'Hostname': '-', 'Pkts From': '0', 'Pkts To': '1', 'Net Range': '8.8.8.0/24',
+            'Net Name': 'GOGL', 'Country': 'US', 'Mal Score': '75', 'Mal Type': 'botnet_cc',
+            'Mal Alias': 'BokBot,IceID'})
         self.assertEqual(self.request.call_args_list[0].kwargs['headers'], {'Auth-Key': KEY})
         self.assertNotIn(KEY, output)
 
     def test_only_public_ips_are_looked_up(self):
-        ips = pcap_analyzer.get_public_ips({
-            '10.0.0.1', '172.16.0.1', '192.168.1.1', '127.0.0.1', '169.254.1.1', '0.0.0.0', '100.64.0.1',
-            '224.0.0.251', '239.255.255.250', '255.255.255.255', '203.0.113.9', '9.9.9.9', '100.0.0.1'})
-        self.assertEqual(ips, ['9.9.9.9', '100.0.0.1'])
-        ips = pcap_analyzer.get_public_ips({
-            '::1', '::', 'fe80::1', 'fd00::1', 'ff02::fb', '2001:db8::1', '2620:fe::fe', '9.9.9.9'})
-        self.assertEqual(ips, ['9.9.9.9', '2620:fe::fe'])
+        ips = ['10.0.0.1', '172.16.0.1', '192.168.1.1', '127.0.0.1', '169.254.1.1', '0.0.0.0', '100.64.0.1',
+               '224.0.0.251', '239.255.255.250', '255.255.255.255', '203.0.113.9', '9.9.9.9', '100.0.0.1',
+               '::1', '::', 'fe80::1', 'fd00::1', 'ff02::fb', '2001:db8::1', '2620:fe::fe', 'not an address']
+        self.assertEqual([ip for ip in ips if pcap_analyzer.public_address(ip)], ['9.9.9.9', '100.0.0.1', '2620:fe::fe'])
+        self.write_pcap('a.pcap', *ips[:-1])
+        output = self.run_main()[1]
+        self.assertEqual([row[0] for row in self.rows(output)], ['IP', '9.9.9.9', '100.0.0.1', '2620:fe::fe'])
+        self.assertEqual(self.request.call_count, 6)
 
     def test_counts_packets_in_each_direction(self):
-        link = Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02')
         packets = [('192.168.1.5', '9.9.9.9')] * 2 + [('8.8.8.8', '192.168.1.5')] * 3 + [
             ('192.168.1.5', '8.8.8.8'), ('8.8.8.8', '1.1.1.1')]
         wrpcap(os.path.join(self.directory, 'a.pcap'),
-               [link / ARP()] + [link / IP(src=src, dst=dst) / TCP() for src, dst in packets])
+               [LINK / ARP()] + [LINK / IP(src=src, dst=dst) / TCP() for src, dst in packets])
         self.write_pcap('b.pcap', '2620:fe::fe')
         output = self.run_main()[1]
-        self.assertEqual(self.cells(output, '8.8.8.8')[1:3], ['4', '1'])
-        self.assertEqual(self.cells(output, '9.9.9.9')[1:3], ['0', '2'])
-        self.assertEqual(self.cells(output, '1.1.1.1')[1:3], ['0', '1'])
-        self.assertEqual(self.cells(output, '2620:fe::fe')[1:3], ['0', '1'])
+        self.assertEqual(self.counts(output, '8.8.8.8'), ['4', '1'])
+        self.assertEqual(self.counts(output, '9.9.9.9'), ['0', '2'])
+        self.assertEqual(self.counts(output, '1.1.1.1'), ['0', '1'])
+        self.assertEqual(self.counts(output, '2620:fe::fe'), ['0', '1'])
         positions = [output.index(f' {ip} ') for ip in ('8.8.8.8', '9.9.9.9', '1.1.1.1')]
         self.assertEqual(positions, sorted(positions), 'the busiest IP comes first')
 
@@ -171,10 +209,10 @@ class AnalyzerTest(unittest.TestCase):
         pcap = self.write_pcap('a.pcap', '8.8.8.8', '9.9.9.9')
         self.threatfox = response({'query_status': 'ok', 'data': [ioc('8.8.8.8:443', 75)]})
         self.assertEqual(self.export('out.JSON'), [
-            {'source': pcap, 'ip': '8.8.8.8', 'packets_from': 0, 'packets_to': 1, 'ripe_checked': True,
-             'net_range': '8.8.8.0/24', 'net_name': 'GOGL', 'country': 'US', 'threatfox_checked': True,
-             'mal_score': 75, 'mal_type': 'botnet_cc', 'mal_alias': 'BokBot,IceID'},
-            {'source': pcap, 'ip': '9.9.9.9', 'packets_from': 0, 'packets_to': 1, 'ripe_checked': True,
+            {'source': pcap, 'ip': '8.8.8.8', 'hostnames': [], 'packets_from': 0, 'packets_to': 1,
+             'ripe_checked': True, 'net_range': '8.8.8.0/24', 'net_name': 'GOGL', 'country': 'US',
+             'threatfox_checked': True, 'mal_score': 75, 'mal_type': 'botnet_cc', 'mal_alias': 'BokBot,IceID'},
+            {'source': pcap, 'ip': '9.9.9.9', 'hostnames': [], 'packets_from': 0, 'packets_to': 1, 'ripe_checked': True,
              'net_range': '8.8.8.0/24', 'net_name': 'GOGL', 'country': 'US', 'threatfox_checked': True,
              'mal_score': None, 'mal_type': None, 'mal_alias': None}])
 
@@ -227,26 +265,44 @@ class AnalyzerTest(unittest.TestCase):
         self.assertIn('disk full', output)
 
     def capture(self, sniffer, *args, interrupt=True):
-        """Run a live capture, pressing Ctrl+C once the packets have been looked up."""
-        lookup = pcap_analyzer.Enricher.lookup
-        interrupt = [True] if interrupt else []
-        expected = len(pcap_analyzer.get_public_ips(
-            {packet[layer].dst for packet in sniffer.packets for layer in (IP, IPv6) if layer in packet}))
-
-        def lookup_then_interrupt(enricher, ip):
-            result = lookup(enricher, ip)
-            if interrupt and len(enricher.results) == expected:
-                interrupt.clear()
-                raise KeyboardInterrupt
-            return result
-
-        with mock.patch.object(pcap_analyzer, 'start_sniffer', sniffer.start), \
-                mock.patch.object(pcap_analyzer.Enricher, 'lookup', lookup_then_interrupt):
+        """Run a live capture, pressing Ctrl+C once the packets have arrived."""
+        sniffer.interrupt = interrupt
+        with mock.patch.object(pcap_analyzer, 'start_sniffer', sniffer.start):
             return self.run_main('-i', 'eth0', *args, directory=False)
 
     def packets(self, *pairs):
-        return [Ether() / ARP()] + [
-            Ether() / (IPv6(src=src, dst=dst) if ':' in dst else IP(src=src, dst=dst)) / TCP() for src, dst in pairs]
+        return [LINK / ARP()] + [
+            LINK / (IPv6(src=src, dst=dst) if ':' in dst else IP(src=src, dst=dst)) / TCP() for src, dst in pairs]
+
+    def test_shows_the_hostnames_that_were_looked_up(self):
+        self.write_pcap('a.pcap', '8.8.8.8', '2620:fe::fe', '1.1.1.1', '9.9.9.9', more=[
+            dns_answer('Example.COM', '8.8.8.8', '2620:fe::fe', '192.168.1.9', alias='cdn.example.net'),
+            dns_answer('other.example', '8.8.8.8'), dns_answer('example.com', '8.8.8.8'),
+            LINK / IP(src='192.168.1.5', dst='9.9.9.9') / UDP(dport=53) / DNS(qd=DNSQR(qname='query.example')),
+            LINK / IP(src='192.168.1.1', dst='192.168.1.5') / UDP(sport=53) / (b'\xff' * 40)])
+        results = {result['ip']: result['hostnames'] for result in self.export('out.json')}
+        self.assertEqual(results, {'8.8.8.8': ['example.com', 'other.example'], '2620:fe::fe': ['example.com'],
+                                   '1.1.1.1': [], '9.9.9.9': []})
+        output = self.output.getvalue()
+        self.assertEqual([self.row(output, ip)['Hostname'] for ip in ('8.8.8.8', '2620:fe::fe', '1.1.1.1')],
+                         ['example.com +1', 'example.com', '-'])
+        saved = {result['ip']: result['hostnames'] for result in self.export('out.csv')}
+        self.assertEqual(saved['8.8.8.8'], 'example.com other.example')
+
+    def test_hostnames_are_limited_and_cleaned(self):
+        self.write_pcap('a.pcap', '8.8.8.8', '9.9.9.9', more=[
+            dns_answer(f'n{number}.example', '8.8.8.8') for number in range(7)] + [
+            dns_answer(b'=Bad\x1b[31m[bold] name\xff.example', '9.9.9.9')])
+        results = {result['ip']: result['hostnames'] for result in self.export('out.csv')}
+        self.assertEqual(results['8.8.8.8'], ' '.join(f'n{number}.example' for number in range(5)))
+        self.assertEqual(results['9.9.9.9'], "'=bad?[31m[bold]?name?.example")
+        output = self.output.getvalue()
+        self.assertEqual(self.row(output, '8.8.8.8')['Hostname'], 'n0.example +4')
+        self.assertEqual(self.row(output, '9.9.9.9')['Hostname'], '=bad?[31m[bold]?name?.example')
+
+    def test_live_capture_shows_hostnames(self):
+        sniffer = FakeSniffer([dns_answer('example.com', '8.8.8.8'), *self.packets(('192.168.1.5', '8.8.8.8'))])
+        self.assertEqual(self.row(self.capture(sniffer)[1], '8.8.8.8')['Hostname'], 'example.com')
 
     def test_live_capture_until_interrupted(self):
         sniffer = FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8'), ('8.8.8.8', '192.168.1.5'),
@@ -257,8 +313,9 @@ class AnalyzerTest(unittest.TestCase):
         self.assertTrue(sniffer.stopped.is_set())
         self.assertIn('Capturing on eth0. Press Ctrl+C to stop.', output)
         self.assertIn('Public IPs from live capture on eth0', output)
-        self.assertEqual(self.cells(output, '8.8.8.8')[1:5], ['1', '2', '8.8.8.0/24', 'GOGL'])
-        self.assertEqual(self.cells(output, '2620:fe::fe')[1:3], ['0', '1'])
+        self.assertEqual(self.counts(output, '8.8.8.8'), ['1', '2'])
+        self.assertEqual(self.details(output, '8.8.8.8')[:2], ['8.8.8.0/24', 'GOGL'])
+        self.assertEqual(self.counts(output, '2620:fe::fe'), ['0', '1'])
         with open(path, encoding='utf-8') as file:
             results = json.load(file)
         self.assertEqual([(r['source'], r['ip'], r['packets_to']) for r in results], [
@@ -269,13 +326,13 @@ class AnalyzerTest(unittest.TestCase):
         code, output = self.capture(sniffer, '--count', '2', interrupt=False)
         self.assertEqual(code, 0, output)
         self.assertEqual(sniffer.arguments, ('eth0', 2))
-        self.assertEqual(self.cells(output, '8.8.8.8')[2], '1')
+        self.assertEqual(self.counts(output, '8.8.8.8'), ['0', '1'])
         self.output.truncate(0)
         sniffer = FakeSniffer(self.packets(('192.168.1.5', '9.9.9.9')))
         code, output = self.capture(sniffer, '--duration', '0.3', interrupt=False)
         self.assertEqual(code, 0, output)
         self.assertTrue(sniffer.stopped.is_set())
-        self.assertEqual(self.cells(output, '9.9.9.9')[2], '1')
+        self.assertEqual(self.counts(output, '9.9.9.9'), ['0', '1'])
 
     def test_slow_lookups_do_not_extend_the_capture(self):
         sniffer = FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8')))
@@ -284,7 +341,8 @@ class AnalyzerTest(unittest.TestCase):
         code, output = self.capture(sniffer, '--duration', '0.2', interrupt=False)
         self.assertEqual(code, 0, output)
         self.assertLess(sniffer.stop_time - started, 0.6, 'the capture ran until the lookup finished')
-        self.assertEqual(self.cells(output, '8.8.8.8')[2:5], ['1', '8.8.8.0/24', 'GOGL'])
+        self.assertEqual(self.counts(output, '8.8.8.8'), ['0', '1'])
+        self.assertEqual(self.details(output, '8.8.8.8')[:2], ['8.8.8.0/24', 'GOGL'])
 
     def test_live_capture_without_rights(self):
         code, output = self.capture(FakeSniffer(error=PermissionError(1, 'Operation not permitted')))
@@ -298,7 +356,7 @@ class AnalyzerTest(unittest.TestCase):
         code, output = self.capture(sniffer, interrupt=False)
         self.assertEqual(code, 1)
         self.assertIn('Network is down', output)
-        self.assertEqual(self.cells(output, '8.8.8.8')[2], '1')
+        self.assertEqual(self.counts(output, '8.8.8.8'), ['0', '1'])
 
     def test_live_capture_options(self):
         with mock.patch.object(pcap_analyzer, 'start_sniffer', FakeSniffer().start):
@@ -335,7 +393,7 @@ class AnalyzerTest(unittest.TestCase):
         with open(self.write_pcap('a.pcap', '8.8.8.8', '9.9.9.9'), 'r+b') as file:
             file.truncate(os.path.getsize(file.name) - 10)
         output = self.run_main()[1]
-        self.assertEqual(self.row(output, '8.8.8.8')[2], 'GOGL')
+        self.assertEqual(self.row(output, '8.8.8.8')['Net Name'], 'GOGL')
 
     def test_ripe_falls_back_to_the_route(self):
         self.ripe = response({'data': {
@@ -352,12 +410,12 @@ class AnalyzerTest(unittest.TestCase):
         code, output = self.run_main(key=None)
         self.assertEqual(code, 0)
         self.assertIn('THREATFOX_API_KEY is not set', output)
-        self.assertEqual(self.row(output, '8.8.8.8')[3:], ['US', '?', '?', '?'])
+        self.assertEqual(self.details(output, '8.8.8.8')[2:], ['US', '?', '?', '?'])
         self.assertEqual(self.request.call_count, 1)
 
     def test_no_match_differs_from_failure(self):
         self.write_pcap('a.pcap', '8.8.8.8')
-        self.assertEqual(self.row(self.run_main()[1], '8.8.8.8')[4:], ['-', '-', '-'])
+        self.assertEqual(self.details(self.run_main()[1], '8.8.8.8')[3:], ['-', '-', '-'])
 
     def test_threatfox_failures_do_not_stop_the_run(self):
         for failure, message in (
@@ -375,7 +433,7 @@ class AnalyzerTest(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(output.count(message), 1)
                 for ip in ('8.8.8.8', '9.9.9.9'):
-                    self.assertEqual(self.row(output, ip)[1:], ['8.8.8.0/24', 'GOGL', 'US', '?', '?', '?'])
+                    self.assertEqual(self.details(output, ip), ['8.8.8.0/24', 'GOGL', 'US', '?', '?', '?'])
                 self.assertNotIn(KEY, output)
 
     def test_ripe_problems_do_not_stop_the_run(self):
@@ -386,7 +444,7 @@ class AnalyzerTest(unittest.TestCase):
                 self.output.truncate()
                 self.write_pcap('a.pcap', '8.8.8.8')
                 self.ripe = answer
-                self.assertEqual(self.row(self.run_main()[1], '8.8.8.8')[1:4], [expected] * 3)
+                self.assertEqual(self.details(self.run_main()[1], '8.8.8.8')[:3], [expected] * 3)
 
     def test_threatfox_ignores_longer_addresses(self):
         self.threatfox = response({'query_status': 'ok', 'data': [
@@ -414,7 +472,7 @@ class AnalyzerTest(unittest.TestCase):
         with open(os.path.join(self.directory, 'a.pcap'), 'wb') as file:
             file.write(content)
         code, output = self.run_main()
-        self.assertEqual((code, self.row(output, '8.8.8.8')[2]), (0, 'GOGL'))
+        self.assertEqual((code, self.row(output, '8.8.8.8')['Net Name']), (0, 'GOGL'))
 
     def test_unreadable_pcap_does_not_stop_the_others(self):
         with open(os.path.join(self.directory, 'a.pcap'), 'wb') as file:
@@ -424,14 +482,16 @@ class AnalyzerTest(unittest.TestCase):
         code, output = self.run_main()
         self.assertEqual(code, 1)
         self.assertEqual(output.count('Could not read'), 2)
-        self.assertEqual(self.row(output, '8.8.8.8')[2], 'GOGL')
+        self.assertEqual(self.row(output, '8.8.8.8')['Net Name'], 'GOGL')
 
     def test_text_from_outside_is_not_formatted(self):
         self.write_pcap('[bold]a.pcap', '8.8.8.8')
-        self.ripe = response({'data': {'records': [[{'key': 'netname', 'value': '[link=x]NAME[/link]'}]]}})
+        self.ripe = response({'data': {'records': [[
+            {'key': 'cidr', 'value': '\x1b[31mX\u202e'}, {'key': 'netname', 'value': '[link=x]NAME[/link]'}]]}})
         output = self.run_main()[1]
         self.assertIn('[bold]a.pcap', output)
-        self.assertEqual(self.row(output, '8.8.8.8')[2], '[link=x]NAME[/link]')
+        self.assertEqual(self.details(output, '8.8.8.8')[:2], ['[31mX', '[link=x]NAME[/link]'])
+        self.assertNotIn('\x1b', output)
 
     def test_empty_and_missing_directories(self):
         self.assertIn('No PCAPs found', self.run_main()[1])
@@ -463,10 +523,9 @@ class RealCaptureTest(unittest.TestCase):
         for line in process.stdout:
             if 'Capturing on pcaptest1' in line:
                 break
-        link = Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02')
-        sendp([link / IP(src='10.0.0.5', dst='192.0.43.8') / TCP()] * 3
-              + [link / IP(src='192.0.43.8', dst='10.0.0.5') / TCP()] * 2
-              + [link / IPv6(src='fd00::5', dst='2620:fe::fe') / TCP()], iface='pcaptest0', verbose=False)
+        sendp([LINK / IP(src='10.0.0.5', dst='192.0.43.8') / TCP()] * 3
+              + [LINK / IP(src='192.0.43.8', dst='10.0.0.5') / TCP()] * 2
+              + [LINK / IPv6(src='fd00::5', dst='2620:fe::fe') / TCP()], iface='pcaptest0', verbose=False)
         rest, _ = process.communicate(timeout=120)
         self.assertEqual(process.returncode, 0, rest)
         with open(output, encoding='utf-8') as file:
