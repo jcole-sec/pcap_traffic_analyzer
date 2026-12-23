@@ -161,6 +161,17 @@ def service_port(packet):
     return None
 
 
+def count_port(ports, port):
+    """ Counts a port, keeping only the MAX_PORTS busiest so that a port scan cannot use up the memory """
+    if port in ports or len(ports) < MAX_PORTS:
+        ports[port] += 1
+    else:
+        # The "space-saving" method: the new port takes over the place and count of the least used
+        # one. A port that gets busy later then still rises to the top.
+        least_used = min(ports, key=ports.get)
+        ports[port] = ports.pop(least_used) + 1
+
+
 def busiest_ports(ports):
     """ Returns ports as text such as 443/tcp, with the most used first """
     ordered = sorted(ports.items(), key=lambda item: (-item[1], item[0]))
@@ -192,9 +203,8 @@ class Traffic:
         if public_address(ip):
             counters = self.ips.setdefault(ip, {'packets_from': 0, 'packets_to': 0, 'ports': Counter()})
             counters[direction] += 1
-            # A port scan must not use up the memory
-            if port and (port in counters['ports'] or len(counters['ports']) < MAX_PORTS):
-                counters['ports'][port] += 1
+            if port:
+                count_port(counters['ports'], port)
 
     def learn_hostnames(self, dns):
         if not dns.qr or not dns.qd:

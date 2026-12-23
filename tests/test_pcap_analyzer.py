@@ -311,12 +311,16 @@ class AnalyzerTest(unittest.TestCase):
             *packets(TCP, 443, 5), *packets(TCP, 8080, 1), *packets(UDP, 443, 2), *packets(UDP, 53, 2),
             *packets(TCP, 22, 1), *packets(TCP, 44271, 3, ip='9.9.9.9'),
             LINK / IP(src='192.168.1.5', dst='1.1.1.1') / ICMP(), LINK / IPv6(src='fe80::1', dst='2620:fe::fe') / UDP(sport=50000, dport=123),
-            *[LINK / IP(src='100.0.0.1', dst='192.168.1.5') / TCP(sport=40000, dport=port) for port in range(1, 201)]])
+            # A scan, with busy ports in the middle of it and after it
+            *[LINK / IP(src='100.0.0.1', dst='192.168.1.5') / layer(sport=40000, dport=port)
+              for number in range(1, 201) for layer, port in ((TCP, number), (UDP, 5000))],
+            *[LINK / IP(src='100.0.0.1', dst='192.168.1.5') / TCP(sport=40000, dport=8443)] * 300])
         results = {result['ip']: result['ports'] for result in self.export('out.json')}
         self.assertEqual(results['8.8.8.8'], ['443/tcp', '53/udp', '443/udp', '22/tcp', '8080/tcp'])
         self.assertEqual(results['9.9.9.9'], ['44271/tcp'])
         self.assertEqual((results['1.1.1.1'], results['2620:fe::fe']), ([], ['123/udp']))
-        self.assertEqual(results['100.0.0.1'], [f'{port}/tcp' for port in range(1, 51)], 'a scan is cut off')
+        self.assertEqual(len(results['100.0.0.1']), 50, 'a scan is cut off')
+        self.assertEqual(results['100.0.0.1'][:2], ['8443/tcp', '5000/udp'], 'but the busy ports are kept')
         output = self.output.getvalue()
         self.assertEqual([self.row(output, ip)['Ports'] for ip in ('8.8.8.8', '9.9.9.9', '1.1.1.1')],
                          ['443/tcp, 53/udp, 443/udp +2', '44271/tcp', '-'])

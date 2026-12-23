@@ -44,7 +44,7 @@ Script steps:
 Data returned includes:
 - Public IP Address, with the busiest first
 - Host name the IP was looked up under, taken from the DNS answers in the capture (`+1` means there are more; files saved with `--output` list up to five)
-- Ports used with that IP, with the busiest first (`+2` means there are more; saved files list up to 50). The lower port of each packet is counted, since the higher one is usually the client's temporary port
+- Ports used with that IP, with the busiest first (`+2` means there are more; saved files list the 50 busiest). The lower port of each packet is counted, since the higher one is usually the client's temporary port
 - Number of packets sent from and to that IP
 - Network Range of associated IP (RIPE data)
 - Network name (RIPE data)
