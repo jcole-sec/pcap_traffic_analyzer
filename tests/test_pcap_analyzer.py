@@ -453,6 +453,78 @@ class AnalyzerTest(unittest.TestCase):
         for _, pieces in traffic.hellos.values():
             self.assertLessEqual(sum(map(len, pieces.values())), pcap_analyzer.MAX_HELLO_SIZE)
 
+    def test_saved_lookups_are_used_in_later_runs(self):
+        self.write_pcap('a.pcap', '8.8.8.8', '1.1.1.1')
+        cache = os.path.join(self.directory, 'lookups.json')
+        code, output = self.run_main('--cache', cache)
+        self.assertEqual((code, self.request.call_count), (0, 4))
+        expected = self.rows(output)
+        with open(cache, encoding='utf-8') as file:
+            self.assertNotIn(KEY, file.read())
+        self.assertEqual(sorted(os.listdir(self.directory)), ['a.pcap', 'lookups.json'])
+
+        self.output.truncate(0)
+        self.output.seek(0)
+        code, output = self.run_main('--cache', cache)
+        self.assertEqual((code, self.request.call_count), (0, 4), 'nothing was asked again')
+        self.assertEqual(self.rows(output), expected)
+
+        # Results from ThreatFox get old first, and only the IPs that are new are asked about
+        self.write_pcap('b.pcap', '9.9.9.9')
+        for age, requests_expected in ((2 * 86400, 4 + 3 + 1), (8 * 86400, 8 + 3 + 2)):
+            later = time.time() + age
+            with self.subTest(age=age), mock.patch.object(pcap_analyzer.time, 'time', return_value=later):
+                self.run_main('--cache', cache)
+                self.assertEqual(self.request.call_count, requests_expected)
+
+    def test_failed_lookups_are_not_saved(self):
+        self.write_pcap('a.pcap', '8.8.8.8')
+        cache = os.path.join(self.directory, 'lookups.json')
+        working, self.ripe = self.ripe, response({}, 404)
+        self.run_main('--cache', cache)
+        self.ripe = working
+        self.request.reset_mock()
+        output = self.run_main('--cache', cache)[1]
+        self.assertEqual([call.args[1] for call in self.request.call_args_list], [pcap_analyzer.RIPE_URL])
+        self.assertEqual(self.rows(output)[-1][0], '8.8.8.8')
+
+    def test_other_files_are_not_replaced_by_the_cache(self):
+        self.write_pcap('a.pcap', '8.8.8.8')
+        cache = os.path.join(self.directory, 'other.json')
+        for content in ('', '[]', '{"ripe": {}}', 'text', '[' * 100000):
+            with self.subTest(content=content[:20]):
+                with open(cache, 'w', encoding='utf-8') as file:
+                    file.write(content)
+                code, output = self.run_main('--cache', cache)
+                self.assertEqual((code, self.request.call_count), (2, 0))
+                self.assertIn('has no saved lookup results', output)
+                with open(cache, encoding='utf-8') as file:
+                    self.assertEqual(file.read(), content)
+
+    def test_damaged_cache_entries_are_ignored(self):
+        self.write_pcap('a.pcap', '8.8.8.8')
+        cache = os.path.join(self.directory, 'lookups.json')
+        good = [time.time(), ['50', 'b', 'c']]
+        for entry in (None, [], [good[0], ['a', 'b']], [good[0], [1, 2, 3]], ['x', good[1]],
+                      [good[0] + 1000, good[1]], [True, good[1]], [good[0], ['high', 'b', 'c']]):
+            with self.subTest(entry=entry):
+                self.request.reset_mock()
+                with open(cache, 'w', encoding='utf-8') as file:
+                    json.dump({'format': pcap_analyzer.SavedLookups.FORMAT,
+                               'ripe': {'8.8.8.8': good}, 'threatfox': {'8.8.8.8': entry}}, file)
+                self.assertEqual(self.run_main('--cache', cache)[0], 0)
+                self.assertEqual(self.request.call_count, 1)
+
+    def test_results_are_shown_if_the_cache_cannot_be_saved(self):
+        self.write_pcap('a.pcap', '8.8.8.8')
+        cache = os.path.join(self.directory, 'lookups.json')
+        with mock.patch('os.replace', side_effect=OSError('disk full')):
+            code, output = self.run_main('--cache', cache)
+        self.assertEqual(code, 0)
+        self.assertIn('Could not save the lookup results: disk full', output)
+        self.assertEqual(self.row(output, '8.8.8.8')['Country'], 'US')
+        self.assertEqual(os.listdir(self.directory), ['a.pcap'], 'no temporary file is left')
+
     def test_damaged_tls_messages_are_ignored(self):
         hello = client_hello('www.example.com')
         generator = random.Random(1)

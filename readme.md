@@ -148,6 +148,16 @@ sudo python3 pcap_analyzer.py -i eth0 --filter "tcp port 443"
 - `--filter` captures only the packets that match, in [tcpdump syntax](https://www.tcpdump.org/manpages/pcap-filter.7.html): `"tcp port 443"`, `"not port 22"`, `"host 192.0.2.7"`. A filter with a mistake is reported before the capture starts. Filters need libpcap, which Linux and macOS usually have and which comes with Npcap on Windows.
 - The packets themselves are not saved.
 
+### Remembering lookups
+
+With `--cache FILE`, lookup results are kept in a file and used again in later runs, so the services are not asked twice about the same IP:
+
+```
+python3 pcap_analyzer.py -d samples/ --cache lookups.json
+```
+
+Results from ThreatFox are used for a day and those from RIPE for a week. Failed lookups are not kept. The file contains the IPs that were looked up, but no key. If the file exists and is something else, it is not touched and the exit code is 2.
+
 ### Saving results
 
 Save the results of all pcaps, or of a live capture, to one file:
