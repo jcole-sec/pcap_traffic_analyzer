@@ -566,7 +566,7 @@ class SavedLookups:
                         # The score from ThreatFox is used as a number
                         usable = service != 'threatfox' or first == NO_RESULT or re.fullmatch('[0-9]{1,3}', first)
                         known_since = self.results[service].get(ip, (0, None))[0]
-                        if usable and 0 <= now - when < max_age and when > known_since:
+                        if usable and now - max_age < when <= now and when > known_since:
                             self.results[service][ip] = when, tuple(result)
 
     def get(self, service, ip):

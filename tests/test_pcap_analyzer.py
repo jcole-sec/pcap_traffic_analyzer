@@ -590,7 +590,8 @@ class AnalyzerTest(unittest.TestCase):
         cache = os.path.join(self.directory, 'lookups.json')
         good = [time.time(), ['50', 'b', 'c']]
         for entry in (None, [], [good[0], ['a', 'b']], [good[0], [1, 2, 3]], ['x', good[1]],
-                      [good[0] + 1000, good[1]], [True, good[1]], [good[0], ['high', 'b', 'c']]):
+                      [good[0] + 1000, good[1]], [True, good[1]], [good[0], ['high', 'b', 'c']],
+                      [10 ** 400, good[1]], [-10 ** 400, good[1]], [float('nan'), good[1]], [float('inf'), good[1]]):
             with self.subTest(entry=entry):
                 self.request.reset_mock()
                 with open(cache, 'w', encoding='utf-8') as file:
