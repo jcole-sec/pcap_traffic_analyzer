@@ -406,9 +406,18 @@ class AnalyzerTest(unittest.TestCase):
     def test_shows_the_server_names_of_tls_connections(self):
         hello = client_hello('www.Example.com')
         for ip in ('8.8.8.8', '2001:4860:4860::8888'):
-            for sizes in ((), (6,), (100,), (len(hello) - 1,), (50, 60, 70)):
+            for sizes in ((), (2,), (4,), (5,), (6,), (100,), (len(hello) - 1,), (50, 60, 70)):
                 with self.subTest(ip=ip, sizes=sizes):
                     self.assertEqual(self.hostnames(*tls_packets(hello, ip, sizes)), {ip: ['www.example.com']})
+
+    def test_server_names_can_be_spread_over_tls_records(self):
+        message = client_hello('www.example.com')[5:]
+        for size in (1, 3, 40, 100, len(message) - 1):
+            pieces = [message[start:start + size] for start in range(0, len(message), size)]
+            data = b''.join(b'\x16\x03\x01' + len(piece).to_bytes(2, 'big') + piece for piece in pieces)
+            for sizes in ((), (6,), (47,), (46, 1, 2, 60)):
+                with self.subTest(record=size, packets=sizes):
+                    self.assertEqual(self.hostnames(*tls_packets(data, sizes=sizes)), {'8.8.8.8': ['www.example.com']})
 
     def test_split_server_names_survive_repeated_and_mixed_packets(self):
         first = tls_packets(client_hello('first.example'), sizes=(60,), port=50001)

@@ -55,7 +55,7 @@ FORMULA_STARTS = tuple('=+-@\uff1d\uff0b\uff0d\uff20')     # including the full-
 LIVE_ROWS = 20      # IPs shown while capturing; the final table has all of them
 MAX_HOSTNAMES = 5   # host names kept for each IP
 MAX_HELLOS = 100    # TLS connections whose first message is waiting for its next packet
-MAX_HELLO_SIZE = 5 + 2 ** 14    # the largest TLS record
+MAX_HELLO_SIZE = 2 ** 14        # bytes of such a message that are kept
 MAX_PORTS = 50      # ports kept for each IP
 MIN_HOSTNAME_WIDTH = 18
 GOOD_HOSTNAME_WIDTH = 32
@@ -213,6 +213,23 @@ def clean_hostname(name):
     return ''.join(character if '!' <= character <= '~' else '?' for character in text)
 
 
+def first_message(data):
+    """ Returns the first message of a TLS connection, which can be spread over several records, and whether
+        the rest of it is still to come """
+    message, position = b'', 0
+    while data[position:position + 2] == b'\x16\x03'[:len(data) - position]:     # a record with setup messages
+        if position + 5 > len(data):
+            return message, True
+        end = position + 5 + int.from_bytes(data[position + 3:position + 5], 'big')
+        message += data[position + 5:end]
+        if len(message) >= 4 + int.from_bytes(message[1:4], 'big') > 4:
+            return message, False
+        if end >= len(data):
+            return message, True
+        position = end
+    return message, False
+
+
 def server_name(hello):
     """ Returns the name of the server a TLS connection is for, from its first message, or b'' if it is not there.
         The message may be incomplete. Raises an IndexError if it ends early or is damaged. """
@@ -331,13 +348,13 @@ class Traffic:
                 return      # an acknowledgement, or a packet that was sent again
             del self.hellos[connection]
             data = start + data
-        elif data[:2] != b'\x16\x03' or data[5:6] != b'\x01' or not public_address(ip.dst):
+        elif data[:2] != b'\x16\x03' or data[5:6] not in (b'', b'\x01') or not public_address(ip.dst):
             return          # not the start of a TLS connection to a public IP
-        size = 5 + int.from_bytes(data[3:5], 'big')
+        message, unfinished = first_message(data)
         try:
-            self.add_hostname(ip.dst, clean_hostname(server_name(data[5:size])))
+            self.add_hostname(ip.dst, clean_hostname(server_name(message)))
         except IndexError:
-            if len(data) < size <= MAX_HELLO_SIZE:
+            if unfinished and len(data) <= MAX_HELLO_SIZE:
                 if len(self.hellos) >= MAX_HELLOS:      # forget the oldest, whose rest probably never came
                     del self.hellos[next(iter(self.hellos))]
                 self.hellos[connection] = data, following
