@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import functools
 import gzip
 import ipaddress
 import json
@@ -11,7 +12,6 @@ import sys
 import threading
 import time
 import zlib
-from collections import Counter
 
 import requests
 from rich.console import Console
@@ -20,6 +20,7 @@ from rich.markup import escape
 from rich.progress import track
 from rich.table import Table
 from scapy.error import Scapy_Exception
+from scapy.layers.dns import DNS
 from scapy.layers.inet import IP
 from scapy.layers.inet6 import IPv6
 from scapy.utils import PcapReader
@@ -33,8 +34,22 @@ NO_RESULT = '-'     # the service has no data
 NOT_CHECKED = '?'   # the lookup failed or was skipped, so nothing is known
 FORMULA_STARTS = tuple('=+-@＝＋－＠')     # including the full-width forms
 LIVE_ROWS = 20      # IPs shown while capturing; the final table has all of them
-EXPORT_FIELDS = ('source', 'ip', 'packets_from', 'packets_to', 'ripe_checked', 'net_range', 'net_name', 'country',
-                 'threatfox_checked', 'mal_score', 'mal_type', 'mal_alias')
+MAX_HOSTNAMES = 5   # host names kept for each IP
+LOOKUP_FIELDS = ('net_range', 'net_name', 'country', 'mal_score', 'mal_type', 'mal_alias')
+EXPORT_FIELDS = ('source', 'ip', 'hostnames', 'packets_from', 'packets_to', 'ripe_checked', *LOOKUP_FIELDS[:3],
+                 'threatfox_checked', *LOOKUP_FIELDS[3:])
+COLUMNS = (     # heading, field, style, alignment
+    ('IP', 'ip', 'cyan', 'left'),
+    ('Hostname', 'hostnames', 'cyan', 'left'),
+    ('Pkts From', 'packets_from', None, 'right'),
+    ('Pkts To', 'packets_to', None, 'right'),
+    ('Net Range', 'net_range', 'dim cyan', 'left'),
+    ('Net Name', 'net_name', 'dim cyan', 'left'),
+    ('Country', 'country', 'dim cyan', 'left'),
+    ('Mal Score', 'mal_score', 'red', 'left'),
+    ('Mal Type', 'mal_type', 'red', 'left'),
+    ('Mal Alias', 'mal_alias', 'red', 'left'),
+)
 
 console = Console()
 
@@ -116,26 +131,84 @@ def get_pcaps(srcdir):
     )
 
 
-def count_packets(pcap):
-    """ Returns how many packets each IP in a pcap sent, and how many it received """
-    sent, received = Counter(), Counter()
+@functools.lru_cache(maxsize=65536)
+def public_address(ip):
+    """ Returns the IP as an address object if it is public (e.g., non-RFC1918, loopback, linklocal, ...) """
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    return address if address.is_global and not address.is_multicast else None
+
+
+def clean_hostname(name):
+    """ Returns a host name from a packet as lower-case text without unusual characters """
+    text = name.decode('ascii', 'replace') if isinstance(name, bytes) else str(name)
+    text = text.rstrip('.').lower()[:253]
+    return ''.join(character if '!' <= character <= '~' else '?' for character in text)
+
+
+class Traffic:
+    """Counts the packets of each public IP, and collects the host names that resolved to it."""
+
+    def __init__(self):
+        self.lock = threading.Lock()    # during a live capture, packets arrive on another thread
+        self.ips = {}                   # public IP: its counters
+        self.hostnames = {}             # public IP: the names it was looked up under
+
+    def add(self, packet):
+        with self.lock:
+            for layer in (IP, IPv6):
+                if layer in packet:
+                    self.count(packet[layer].src, 'packets_from')
+                    self.count(packet[layer].dst, 'packets_to')
+            if DNS in packet:
+                try:
+                    self.learn_hostnames(packet[DNS])
+                except (AttributeError, IndexError, TypeError, ValueError):
+                    pass  # a damaged DNS message
+
+    def count(self, ip, direction):
+        if public_address(ip):
+            counters = self.ips.setdefault(ip, {'packets_from': 0, 'packets_to': 0})
+            counters[direction] += 1
+
+    def learn_hostnames(self, dns):
+        if not dns.qr or not dns.qd:
+            return
+        # The name that was asked for, since the answers may be for an alias of it
+        name = clean_hostname(dns.qd[0].qname)
+        for record in dns.an or ():
+            if name and record.type in (1, 28):  # A and AAAA
+                address = public_address(str(record.rdata))
+                if address:
+                    names = self.hostnames.setdefault(str(address), [])
+                    if name not in names and len(names) < MAX_HOSTNAMES:
+                        names.append(name)
+
+    def rows(self, limit=None):
+        """ Returns what is known about each public IP, with the busiest first """
+        with self.lock:
+            rows = [{'ip': ip, 'hostnames': list(self.hostnames.get(ip, ())), **counters}
+                    for ip, counters in self.ips.items()]
+
+        def order(row):
+            address = public_address(row['ip'])
+            return -(row['packets_from'] + row['packets_to']), address.version, address
+        return sorted(rows, key=order)[:limit]
+
+
+def read_pcap(pcap):
+    """ Returns the traffic in a pcap """
+    traffic = Traffic()
     # Opened here because Scapy leaves a damaged file open, which locks it on Windows
     with open(pcap, 'rb') as file:
         compressed = file.peek(2)[:2] == b'\x1f\x8b'
         with gzip.GzipFile(fileobj=file) if compressed else file as stream:
             # Read one packet at a time, so large files don't have to fit in memory
             for packet in PcapReader(stream):
-                for layer in (IP, IPv6):
-                    if layer in packet:
-                        sent[packet[layer].src] += 1
-                        received[packet[layer].dst] += 1
-    return sent, received
-
-
-def get_public_ips(ips):
-    """ Returns a sorted list of public ips (e.g., non-RFC1918, loopback, linklocal, ...) """
-    addresses = [ipaddress.ip_address(ip) for ip in ips]
-    return [str(ip) for ip in sorted(addresses, key=lambda ip: (ip.version, ip)) if ip.is_global and not ip.is_multicast]
+                traffic.add(packet)
+    return traffic
 
 
 def request_json(service, method, url, **options):
@@ -228,32 +301,40 @@ class Enricher:
             self.results[ip] = (*self.attempt(ripe_lookup, ip), *threat)
         return self.results[ip]
 
+    def describe(self, row, wait=True):
+        """ Returns the row with the lookup results added. Without waiting, only those already known. """
+        result = self.lookup(row['ip']) if wait else self.results.get(row['ip'], (NOT_CHECKED,) * len(LOOKUP_FIELDS))
+        return {**row, **dict(zip(LOOKUP_FIELDS, result))}
+
+
+def display(value):
+    """ Returns a value as text for the table, without characters that could change the terminal """
+    if isinstance(value, list):
+        value = (value[0] + (f' +{len(value) - 1}' if len(value) > 1 else '')) if value else NO_RESULT
+    return escape(''.join(character if character.isprintable() else ' ' for character in str(value)))
+
 
 def build_table(source, rows):
-    table = Table(title=f'Public IPs from {escape(source)}',
+    table = Table(title=f'Public IPs from {display(source)}',
                   caption=f'{NO_RESULT} no data   {NOT_CHECKED} not checked')
-    table.add_column('IP', style='cyan', no_wrap=True)
-    for name in ('Pkts From', 'Pkts To'):
-        table.add_column(name, justify='right')
-    for name in ('Net Range', 'Net Name', 'Country'):
-        table.add_column(name, style='dim cyan')
-    for name in ('Mal Score', 'Mal Type', 'Mal Alias'):
-        table.add_column(name, style='red')
+    for name, _, style, justify in COLUMNS:
+        table.add_column(name, style=style, justify=justify, no_wrap=name == 'IP')
     for row in rows:
-        table.add_row(*(escape(str(value)) for value in row))
+        table.add_row(*(display(row[key]) for _, key, _, _ in COLUMNS))
     return table
 
 
-def export_row(pcap, row):
-    """ Returns a table row as a dictionary, with None where there is no data """
-    ip, sent, received, *details = row
-    network, threat = details[:3], details[3:]
-    checked = [part != [NOT_CHECKED] * 3 for part in (network, threat)]
-    network, threat = ([None if value in (NO_RESULT, NOT_CHECKED) else value for value in part]
-                       for part in (network, threat))
-    if threat[0] is not None:
-        threat[0] = int(threat[0])
-    return dict(zip(EXPORT_FIELDS, (pcap, ip, sent, received, checked[0], *network, checked[1], *threat)))
+def export_row(source, row):
+    """ Returns a table row as a dictionary for a file, with None where there is no data """
+    result = {'source': source, **row}
+    for service, fields in (('ripe', LOOKUP_FIELDS[:3]), ('threatfox', LOOKUP_FIELDS[3:])):
+        result[f'{service}_checked'] = any(row[field] != NOT_CHECKED for field in fields)
+        for field in fields:
+            if row[field] in (NO_RESULT, NOT_CHECKED):
+                result[field] = None
+    if result['mal_score'] is not None:
+        result['mal_score'] = int(result['mal_score'])
+    return {field: result[field] for field in EXPORT_FIELDS}
 
 
 def spreadsheet_safe(value):
@@ -272,7 +353,8 @@ def save_results(path, results):
         writer = csv.DictWriter(file, EXPORT_FIELDS)
         writer.writeheader()
         for result in results:
-            writer.writerow({name: spreadsheet_safe(value) for name, value in result.items()})
+            writer.writerow({name: spreadsheet_safe(' '.join(value) if isinstance(value, list) else value)
+                             for name, value in result.items()})
 
 
 def finish(output, results, code):
@@ -286,12 +368,6 @@ def finish(output, results, code):
         return 1
     console.print(f'\\[*] Saved {len(results)} results to {escape(output)}')
     return code
-
-
-def busiest_public_ips(sent, received):
-    ips = get_public_ips(sent.keys() | received.keys())
-    ips.sort(key=lambda ip: sent[ip] + received[ip], reverse=True)
-    return ips
 
 
 def make_enricher():
@@ -333,24 +409,9 @@ def show_interfaces():
 
 def capture_live(args):
     """ Shows the public IPs in live traffic. Returns 0, 1 if the capture failed and 2 for an unknown interface """
-    sent, received = Counter(), Counter()
-    lock = threading.Lock()
-
-    def on_packet(packet):
-        with lock:
-            for layer in (IP, IPv6):
-                if layer in packet:
-                    sent[packet[layer].src] += 1
-                    received[packet[layer].dst] += 1
-
-    def rows(limit=None):
-        with lock:
-            now_sent, now_received = Counter(sent), Counter(received)
-        return [(ip, now_sent[ip], now_received[ip], *enricher.results.get(ip, (NOT_CHECKED,) * 6))
-                for ip in busiest_public_ips(now_sent, now_received)[:limit]]
-
+    traffic = Traffic()
     try:
-        sniffer = start_sniffer(args.interface, on_packet, args.count)
+        sniffer = start_sniffer(args.interface, traffic.add, args.count)
     except UnknownInterface:
         console.print(f'[red]\\[!] Unknown network interface: {escape(args.interface)}. '
                       'Use --list-interfaces to see the names.[/red]')
@@ -377,9 +438,9 @@ def capture_live(args):
     try:
         with Live(console=console, auto_refresh=False, transient=True) as live:
             while sniffer.thread.is_alive() and (end is None or time.monotonic() < end):
-                shown = rows(LIVE_ROWS)
-                live.update(build_table(source, shown), refresh=True)
-                waiting = [row[0] for row in shown if row[0] not in enricher.results]
+                shown = traffic.rows(LIVE_ROWS)
+                live.update(build_table(source, [enricher.describe(row, wait=False) for row in shown]), refresh=True)
+                waiting = [row['ip'] for row in shown if row['ip'] not in enricher.results]
                 if waiting:
                     enricher.lookup(waiting[0])
                 else:
@@ -397,11 +458,9 @@ def capture_live(args):
         if isinstance(error, PermissionError):
             console.print('    Capturing needs administrator or root rights, for example with sudo.')
         code = 1
-    if code and not rows():
+    if code and not traffic.rows():
         return code
-    for row in track(rows(), console=console):
-        enricher.lookup(row[0])
-    final = rows()
+    final = [enricher.describe(row) for row in track(traffic.rows(), console=console)]
     console.print()
     console.print(build_table(source, final))
     return finish(args.output, [export_row(source, row) for row in final], code)
@@ -428,13 +487,12 @@ def main(argv=None):
     for pcap in pcaps:
         console.print(f'\n\\[*] Processing PCAP: {escape(pcap)}\n')
         try:
-            sent, received = count_packets(pcap)
+            traffic = read_pcap(pcap)
         except (OSError, EOFError, zlib.error, Scapy_Exception) as error:
             console.print(f'[red]\\[!] Could not read {escape(pcap)}: {escape(str(error))}[/red]')
             unreadable += 1
             continue
-        ips = busiest_public_ips(sent, received)
-        rows = [(ip, sent[ip], received[ip], *enricher.lookup(ip)) for ip in track(ips, console=console)]
+        rows = [enricher.describe(row) for row in track(traffic.rows(), console=console)]
         console.print()
         console.print(build_table(f'pcap: {pcap}', rows))
         results.extend(export_row(pcap, row) for row in rows)
