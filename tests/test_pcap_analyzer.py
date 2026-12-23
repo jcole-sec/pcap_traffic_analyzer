@@ -532,6 +532,14 @@ class AnalyzerTest(unittest.TestCase):
         with open(cache, encoding='utf-8') as file:
             self.assertEqual(file.read(), 'text')
 
+    def test_the_cache_must_be_a_json_file(self):
+        for name in ('lookups.pcap', 'lookups.CAP', 'lookups'):
+            with self.subTest(name=name), mock.patch('sys.stderr', io.StringIO()) as shown, \
+                    self.assertRaises(SystemExit) as stop:
+                self.run_main('--cache', os.path.join(self.directory, name))
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn('must end in .json', shown.getvalue())
+
     def test_results_and_lookups_need_different_files(self):
         self.write_pcap('a.pcap', '8.8.8.8')
         path = os.path.join(self.directory, 'results.json')

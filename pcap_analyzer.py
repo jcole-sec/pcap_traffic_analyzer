@@ -174,7 +174,7 @@ def parse_arguments(argv=None):
     )
     parser.add_argument(
         '--cache', metavar='FILE',
-        help='Remember lookup results in this file and use them in later runs,\n'
+        help='Remember lookup results in this .json file and use them in later runs,\n'
              'those from ThreatFox for a day and those from RIPE for a week.',
     )
     parser.add_argument(
@@ -193,6 +193,8 @@ def parse_arguments(argv=None):
     if args.cache is not None:
         if args.no_lookup:
             parser.error('--cache makes no sense with --no-lookup')
+        if not args.cache.lower().endswith('.json'):    # above all, it must not look like a pcap
+            parser.error('the file for --cache must end in .json')
         if os.path.isdir(args.cache) or not os.path.isdir(os.path.dirname(args.cache) or '.'):
             parser.error(f'cannot write to {args.cache}')
     if args.output is not None:

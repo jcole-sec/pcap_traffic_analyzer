@@ -123,7 +123,7 @@ options:
   --filter EXPRESSION   With --interface: only capture the packets that match this filter,
                         in tcpdump syntax, such as "tcp port 443" or "not port 22".
   --no-lookup           Send nothing to RIPE or ThreatFox. Shows what the traffic itself tells.
-  --cache FILE          Remember lookup results in this file and use them in later runs,
+  --cache FILE          Remember lookup results in this .json file and use them in later runs,
                         those from ThreatFox for a day and those from RIPE for a week.
   -o FILE, --output FILE
                         Also save the results to a .csv or .json file.
