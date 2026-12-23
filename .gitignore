@@ -11,3 +11,6 @@ dist
 
 # dev
 test
+
+# python
+__pycache__
