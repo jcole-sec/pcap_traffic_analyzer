@@ -531,16 +531,20 @@ class SavedLookups:
         self.path = os.path.realpath(path)
         self.results = {service: {} for service in MAX_SAVED_AGE}   # service: IP: when, and the result
         self.changed = False
+        self.load()
+
+    def load(self):
+        """ Adds the results in the file, except for old ones """
         try:
             with open(self.path, encoding='utf-8') as file:
                 saved = json.load(file)
         except FileNotFoundError:
             return
         except (ValueError, RecursionError) as error:
-            raise NotACache from error
+            raise NotACache('the file has other content') from error
         # Another file, perhaps with results, must not be replaced
         if not isinstance(saved, dict) or saved.get('format') != self.FORMAT:
-            raise NotACache
+            raise NotACache('the file has other content')
         now = time.time()
         for service, max_age in MAX_SAVED_AGE.items():
             entries = saved.get(service)
@@ -549,7 +553,8 @@ class SavedLookups:
                     case [int() | float() as when, [str() as first, str(), str()] as result]:
                         # The score from ThreatFox is used as a number
                         usable = service != 'threatfox' or first == NO_RESULT or re.fullmatch('[0-9]{1,3}', first)
-                        if usable and 0 <= now - when < max_age:
+                        known_since = self.results[service].get(ip, (0, None))[0]
+                        if usable and 0 <= now - when < max_age and when > known_since:
                             self.results[service][ip] = when, tuple(result)
 
     def get(self, service, ip):
@@ -564,6 +569,7 @@ class SavedLookups:
         """ Replaces the file in one step, so that it is never left half written """
         if not self.changed:
             return
+        self.load()     # another run may have added results in the meantime
         with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=os.path.dirname(self.path), delete=False) as file:
             try:
                 json.dump({'format': self.FORMAT, **self.results}, file)
@@ -701,7 +707,7 @@ class Enricher:
             try:
                 with self.changed:
                     self.saved.save()
-            except OSError as error:
+            except (OSError, NotACache) as error:
                 console.print(f'[yellow]\\[!] Could not save the lookup results: {escape(str(error))}[/yellow]')
         return [self.describe(row) for row in rows]
 

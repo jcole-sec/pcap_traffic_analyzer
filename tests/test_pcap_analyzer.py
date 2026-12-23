@@ -504,6 +504,34 @@ class AnalyzerTest(unittest.TestCase):
         self.assertEqual(self.row(output, '8.8.8.8'), expected)
         self.assertEqual(self.row(output, '1.1.1.1')['Mal Score'], pcap_analyzer.NOT_CHECKED)
 
+    def test_results_of_other_runs_are_kept(self):
+        cache = os.path.join(self.directory, 'lookups.json')
+        first, second = pcap_analyzer.SavedLookups(cache), pcap_analyzer.SavedLookups(cache)
+        first.add('ripe', '8.8.8.8', ('a', 'b', 'c'))
+        second.add('ripe', '1.1.1.1', ('d', 'e', 'f'))
+        first.save()
+        second.save()
+        saved = pcap_analyzer.SavedLookups(cache)
+        self.assertEqual(saved.get('ripe', '8.8.8.8'), ('a', 'b', 'c'))
+        self.assertEqual(saved.get('ripe', '1.1.1.1'), ('d', 'e', 'f'))
+
+        # The newer result about an IP wins
+        with mock.patch.object(pcap_analyzer.time, 'time', return_value=time.time() + 60):
+            first.add('ripe', '1.1.1.1', ('g', 'h', 'i'))
+            first.save()
+            second.add('ripe', '9.9.9.9', ('j', 'k', 'l'))
+            second.save()
+            self.assertEqual(pcap_analyzer.SavedLookups(cache).get('ripe', '1.1.1.1'), ('g', 'h', 'i'))
+
+        # A file that was replaced by another one meanwhile is not touched
+        with open(cache, 'w', encoding='utf-8') as file:
+            file.write('text')
+        second.add('ripe', '9.9.9.9', ('j', 'k', 'l'))
+        with self.assertRaises(pcap_analyzer.NotACache):
+            second.save()
+        with open(cache, encoding='utf-8') as file:
+            self.assertEqual(file.read(), 'text')
+
     def test_failed_lookups_are_not_saved(self):
         self.write_pcap('a.pcap', '8.8.8.8')
         cache = os.path.join(self.directory, 'lookups.json')
