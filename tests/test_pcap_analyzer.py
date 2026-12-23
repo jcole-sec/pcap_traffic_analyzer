@@ -445,6 +445,12 @@ class AnalyzerTest(unittest.TestCase):
         first[TCP].seq -= 1
         self.assertEqual(self.hostnames(first, second), {'8.8.8.8': ['www.example.com']})
 
+    def test_server_names_in_a_tunnel_belong_to_the_inner_ip(self):
+        inner = tls_packets(client_hello('www.example.com'))[0][IP]
+        self.assertEqual(self.hostnames(LINK / IPv6(src='2001:db8::5', dst='2001:4860:4860::8888') / inner),
+                         {'2001:4860:4860::8888': [], '8.8.8.8': ['www.example.com']})
+        self.assertEqual(self.hostnames(LINK / IP(src='192.168.1.5', dst='1.1.1.1') / inner)['1.1.1.1'], [])
+
     def test_reused_connection_after_an_unfinished_message(self):
         unfinished = tls_packets(client_hello('old.example'), sizes=(60,))[0]
         new = tls_packets(client_hello('new.example'), sizes=(60,), seq=2 ** 31)

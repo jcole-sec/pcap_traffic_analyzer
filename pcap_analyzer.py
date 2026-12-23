@@ -297,10 +297,14 @@ class Traffic:
             size = packet.wirelen or len(packet.original)
             for layer in (IP, IPv6):
                 if layer in packet:
-                    if TCP in packet:
-                        self.learn_server_name(packet[layer], packet[TCP])
                     self.count(packet[layer].src, 'from', port, size, packet.time)
                     self.count(packet[layer].dst, 'to', port, size, packet.time)
+            if TCP in packet:
+                ip = packet[TCP].underlayer     # of several IP layers in a tunnel, the one that TCP belongs to
+                while ip is not None and not isinstance(ip, (IP, IPv6)):
+                    ip = ip.underlayer
+                if ip is not None:
+                    self.learn_server_name(ip, packet[TCP])
             if DNS in packet:
                 try:
                     self.learn_hostnames(packet[DNS])
