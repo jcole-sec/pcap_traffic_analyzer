@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import zlib
-from collections import Counter
+from collections import Counter, deque
 
 import requests
 from rich.cells import cell_len
@@ -35,6 +35,7 @@ THREATFOX_URL = 'https://threatfox-api.abuse.ch/api/v1/'
 PCAP_SUFFIXES = ('pcap', 'pcapng', '.cap')
 THREATFOX_KEY_VARIABLE = 'THREATFOX_API_KEY'
 TIMEOUT = 30        # seconds
+LOOKUPS_AT_ONCE = 4 # several times faster than one at a time, without straining the free services
 RETRIES = 2         # more tries when a service is busy or the connection drops, after 1 and 2 seconds
 BUSY_STATUSES = (429, 500, 502, 503, 504)
 MAX_RETRY_DELAY = 30    # seconds; if a service asks for more, the lookup fails instead
@@ -385,7 +386,7 @@ def threatfox_lookup(ip, key, retries=RETRIES):
 
 
 class Enricher:
-    """Looks up IPs, asking about each one only once and reporting each problem only once."""
+    """Looks up IPs in the background, several at a time. Asks about each IP once and reports each problem once."""
 
     def __init__(self, threatfox_key, ripe=True):
         self.threatfox_key = threatfox_key
@@ -393,6 +394,17 @@ class Enricher:
         self.results = {}
         self.reported = set()
         self.failing = set()
+        self.started = set()
+        self.waiting = deque()
+        self.workers = 0
+        self.changed = threading.Condition()    # held while changing any of the above
+
+    def report(self, problem):
+        with self.changed:
+            known = problem in self.reported
+            self.reported.add(problem)
+        if not known:
+            console.print(f'[yellow]\\[!] {escape(problem)}. Affected IPs show "{NOT_CHECKED}".[/yellow]')
 
     def attempt(self, lookup, *args):
         # A service that is failing gets one try per IP until it answers again. Otherwise every IP
@@ -403,28 +415,83 @@ class Enricher:
             return result
         except LookupFailed as error:
             self.failing.add(lookup)
-            if str(error) not in self.reported:
-                self.reported.add(str(error))
-                console.print(f'[yellow]\\[!] {escape(str(error))}. Affected IPs show "{NOT_CHECKED}".[/yellow]')
+            self.report(str(error))
             return (NOT_CHECKED,) * 3
 
     def lookup(self, ip):
-        if ip not in self.results:
-            threat = (NOT_CHECKED,) * 3
-            if self.threatfox_key:
-                threat = self.attempt(threatfox_lookup, ip, self.threatfox_key)
-            network = self.attempt(ripe_lookup, ip) if self.ripe else (NOT_CHECKED,) * 3
-            self.results[ip] = (*network, *threat)
-        return self.results[ip]
+        """ Returns what the services know about an IP """
+        threat = (NOT_CHECKED,) * 3
+        if self.threatfox_key:
+            threat = self.attempt(threatfox_lookup, ip, self.threatfox_key)
+        network = self.attempt(ripe_lookup, ip) if self.ripe else (NOT_CHECKED,) * 3
+        return (*network, *threat)
+
+    def start(self, ip):
+        """ Starts looking up an IP in the background, unless that was done before """
+        if not self.ripe and not self.threatfox_key:
+            return
+        with self.changed:
+            if ip in self.started:
+                return
+            self.started.add(ip)
+            self.waiting.append(ip)
+            if self.workers < LOOKUPS_AT_ONCE:
+                self.workers += 1
+                # A daemon thread, so that Ctrl+C does not have to wait for an answer
+                threading.Thread(target=self.work, daemon=True).start()
+
+    def work(self):
+        """ Looks up the waiting IPs, until there are none """
+        while True:
+            with self.changed:
+                if not self.waiting:
+                    self.workers -= 1
+                    return
+                ip = self.waiting.popleft()
+            try:
+                result = self.lookup(ip)
+            except Exception as error:  # noqa: BLE001
+                # Whatever goes wrong, the IP gets a result. Without one, the wait for it would never end.
+                self.report(f'A lookup failed unexpectedly ({type(error).__name__})')
+                result = (NOT_CHECKED,) * len(LOOKUP_FIELDS)
+            with self.changed:
+                self.results[ip] = result
+                self.changed.notify_all()
+
+    def finished(self, ips):
+        """ Yields the IPs as their lookups finish """
+        waiting = set(ips)
+        while waiting:
+            with self.changed:
+                done = waiting & self.results.keys()
+                if not done:
+                    self.changed.wait(0.2)  # not for long, so that Ctrl+C is noticed on Windows too
+                    continue
+            waiting -= done
+            yield from done
+
+    def lookup_all(self, ips):
+        """ Looks up the IPs and shows the progress. Returns when each one has a result. """
+        for ip in ips:
+            self.start(ip)
+        waiting = self.started.intersection(ips) - self.results.keys()
+        if waiting:
+            for _ in track(self.finished(waiting), total=len(waiting), console=console):
+                pass
 
     def unused_fields(self):
         """ Returns the fields that no lookup fills in, so the table can leave them out """
         return (() if self.ripe else LOOKUP_FIELDS[:3]) + (() if self.threatfox_key else LOOKUP_FIELDS[3:])
 
-    def describe(self, row, wait=True):
-        """ Returns the row with the lookup results added. Without waiting, only those already known. """
-        result = self.lookup(row['ip']) if wait else self.results.get(row['ip'], (NOT_CHECKED,) * len(LOOKUP_FIELDS))
+    def describe(self, row):
+        """ Returns the row with the lookup results that are known so far """
+        result = self.results.get(row['ip'], (NOT_CHECKED,) * len(LOOKUP_FIELDS))
         return {**row, **dict(zip(LOOKUP_FIELDS, result))}
+
+    def describe_all(self, rows):
+        """ Returns the rows with their lookup results, waiting for those """
+        self.lookup_all([row['ip'] for row in rows])
+        return [self.describe(row) for row in rows]
 
 
 def readable_size(size):
@@ -639,38 +706,25 @@ def capture_live(args):
     enricher = make_enricher(args)
     source = f'live capture on {args.interface}' + (f', filter: {args.filter}' if args.filter else '')
     console.print(f'\\[*] Capturing on {escape(args.interface)}. Press Ctrl+C to stop.\n')
-    stopping = threading.Lock()
-
-    def stop():
-        with stopping:
-            if sniffer.thread.is_alive():
-                try:
-                    sniffer.stop()
-                except Scapy_Exception:
-                    pass  # it stopped by itself in the meantime
-
-    # A timer ends the capture on time, even while a lookup is waiting for an answer
     end = None if args.duration is None else time.monotonic() + args.duration
-    timer = threading.Timer(args.duration or 0, stop)
-    timer.daemon = True
-    if end is not None:
-        timer.start()
     try:
         with Live(console=console, auto_refresh=False, transient=True) as live:
             while sniffer.thread.is_alive() and (end is None or time.monotonic() < end):
                 shown = traffic.rows(LIVE_ROWS)
-                live.update(build_table(source, [enricher.describe(row, wait=False) for row in shown],
+                # The lookups run in the background, so they hold up neither the table nor the end of the capture
+                for row in shown:
+                    enricher.start(row['ip'])
+                live.update(build_table(source, [enricher.describe(row) for row in shown],
                                         enricher.unused_fields()), refresh=True)
-                waiting = [row['ip'] for row in shown if row['ip'] not in enricher.results]
-                if waiting:
-                    enricher.lookup(waiting[0])
-                else:
-                    sniffer.thread.join(0.5 if end is None else max(0, min(0.5, end - time.monotonic())))
+                sniffer.thread.join(0.5 if end is None else max(0, min(0.5, end - time.monotonic())))
     except KeyboardInterrupt:
         pass
     finally:
-        timer.cancel()
-        stop()
+        if sniffer.thread.is_alive():
+            try:
+                sniffer.stop()
+            except Scapy_Exception:
+                pass  # it stopped by itself in the meantime
 
     code = 0
     if sniffer.exception is not None:
@@ -681,7 +735,7 @@ def capture_live(args):
         code = 1
     if code and not traffic.rows():
         return code
-    final = [enricher.describe(row) for row in track(traffic.rows(), console=console)]
+    final = enricher.describe_all(traffic.rows())
     console.print()
     console.print(build_table(source, final, enricher.unused_fields()))
     return finish(args.output, [export_row(source, row) for row in final], code)
@@ -713,7 +767,7 @@ def main(argv=None):
             console.print(f'[red]\\[!] Could not read {escape(pcap)}: {escape(str(error))}[/red]')
             unreadable += 1
             continue
-        rows = [enricher.describe(row) for row in track(traffic.rows(), console=console)]
+        rows = enricher.describe_all(traffic.rows())
         console.print()
         console.print(build_table(f'pcap: {pcap}', rows, enricher.unused_fields()))
         results.extend(export_row(pcap, row) for row in rows)

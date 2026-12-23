@@ -112,6 +112,8 @@ class AnalyzerTest(unittest.TestCase):
         self.ripe = response(RIPE)
         self.threatfox = response({'query_status': 'no_result', 'data': 'Your search did not yield any results'})
         self.delay = 0  # seconds each lookup takes
+        self.active = self.most_active = 0  # lookups running at the same time
+        self.counting = threading.Lock()
         self.output = io.StringIO()
         console = pcap_analyzer.make_console(file=self.output, width=300)
         environment = {name: value for name, value in os.environ.items() if name != 'THREATFOX_API_KEY'}
@@ -128,7 +130,12 @@ class AnalyzerTest(unittest.TestCase):
 
     def answer(self, method, url, **options):
         self.assertGreater(options['timeout'], 0)
+        with self.counting:
+            self.active += 1
+            self.most_active = max(self.most_active, self.active)
         time.sleep(self.delay)
+        with self.counting:
+            self.active -= 1
         result = self.ripe if url == pcap_analyzer.RIPE_URL else self.threatfox
         if isinstance(result, list):    # one answer after the other, then the last one again
             result = result.pop(0) if len(result) > 1 else result[0]
@@ -680,10 +687,40 @@ class AnalyzerTest(unittest.TestCase):
         connection = requests.ConnectionError()
         self.assertEqual(self.lookup_after(connection, connection, connection), ('?', [1, 2], 3))
 
+    def test_lookups_run_several_at_a_time(self):
+        ips = [f'9.9.9.{number}' for number in range(1, 21)]
+        self.write_pcap('a.pcap', *ips)
+        self.write_pcap('b.pcap', *ips[:5], '8.8.8.8')
+        self.delay = 0.1
+        started = time.monotonic()
+        code, output = self.run_main()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.most_active, pcap_analyzer.LOOKUPS_AT_ONCE)
+        self.assertLess(time.monotonic() - started, 21 * 2 * 0.1, 'no faster than one lookup at a time')
+        self.assertEqual(self.request.call_count, 21 * 2, 'each IP is asked about once, by each service')
+        asked = [call.kwargs['params']['resource'] for call in self.request.call_args_list if 'params' in call.kwargs]
+        self.assertEqual(sorted(asked), sorted([*ips, '8.8.8.8']))
+        for ip in ips:
+            self.assertEqual(self.details(output, ip)[1], 'GOGL')
+
+    def test_unexpected_lookup_error_does_not_stop_the_run(self):
+        self.write_pcap('a.pcap', '8.8.8.8', '9.9.9.9', '1.1.1.1')
+        with mock.patch.object(pcap_analyzer, 'ripe_lookup', side_effect=KeyError('data')):
+            code, output = self.run_main('-o', os.path.join(self.directory, 'out.json'))
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.count('A lookup failed unexpectedly (KeyError)'), 1)
+        for ip in ('8.8.8.8', '9.9.9.9', '1.1.1.1'):
+            self.assertEqual(self.details(output, ip)[1], '?')
+        with open(os.path.join(self.directory, 'out.json'), encoding='utf-8') as file:
+            self.assertEqual({result['ripe_checked'] for result in json.load(file)}, {False})
+
     def test_failing_service_is_asked_once_per_ip_until_it_answers(self):
         ips = ['8.8.8.8', '8.8.4.4', '1.1.1.1', '9.9.9.9']
         self.write_pcap('a.pcap', *ips)
         busy = response(b'', 503)
+        patch = mock.patch.object(pcap_analyzer, 'LOOKUPS_AT_ONCE', 1)  # one after the other, so the order is known
+        patch.start()
+        self.addCleanup(patch.stop)
         # First IP: three tries. Second: one. Third: one, with an answer. Fourth: retries are back.
         self.ripe = [busy, busy, busy, busy, response(RIPE), busy, response(RIPE)]
         output = self.run_main(key=None)[1]
