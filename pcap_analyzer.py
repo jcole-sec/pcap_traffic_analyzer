@@ -28,6 +28,7 @@ THREATFOX_KEY_VARIABLE = 'THREATFOX_API_KEY'
 TIMEOUT = 30        # seconds
 NO_RESULT = '-'     # the service has no data
 NOT_CHECKED = '?'   # the lookup failed or was skipped, so nothing is known
+FORMULA_STARTS = tuple('=+-@＝＋－＠')     # including the full-width forms
 EXPORT_FIELDS = ('pcap', 'ip', 'packets_from', 'packets_to', 'ripe_checked', 'net_range', 'net_name', 'country',
                  'threatfox_checked', 'mal_score', 'mal_type', 'mal_alias')
 
@@ -218,6 +219,13 @@ def export_row(pcap, row):
     return dict(zip(EXPORT_FIELDS, (pcap, ip, sent, received, checked[0], *network, checked[1], *threat)))
 
 
+def spreadsheet_safe(value):
+    """ Returns text that a spreadsheet could run as a formula with a leading quote, which stops that """
+    if isinstance(value, str) and (value[:1].isspace() or value.startswith(FORMULA_STARTS)):
+        return f"'{value}"
+    return value
+
+
 def save_results(path, results):
     with open(path, 'w', encoding='utf-8', newline='') as file:
         if path.lower().endswith('.json'):
@@ -227,10 +235,7 @@ def save_results(path, results):
         writer = csv.DictWriter(file, EXPORT_FIELDS)
         writer.writeheader()
         for result in results:
-            # A leading quote stops spreadsheets from running text from outside as a formula
-            writer.writerow({
-                name: f"'{value}" if isinstance(value, str) and value.startswith(('=', '+', '-', '@', '\t', '\r'))
-                else value for name, value in result.items()})
+            writer.writerow({name: spreadsheet_safe(value) for name, value in result.items()})
 
 
 def finish(output, results, code):

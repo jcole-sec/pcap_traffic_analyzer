@@ -161,6 +161,14 @@ class AnalyzerTest(unittest.TestCase):
         self.assertEqual(results[0]['net_range'], '')
         self.assertEqual(self.export('out.json')[0]['net_name'], '=HYPERLINK("x","Größe, 1")')
 
+    def test_formulas_are_recognized(self):
+        for start in ('', ' ', '\t', '\r', '\n', '\r\n', '\xa0'):
+            for sign in '=+-@＝＋－＠':
+                text = f'{start}{sign}1+1'
+                self.assertEqual(pcap_analyzer.spreadsheet_safe(text), f"'{text}")
+        for value in ('GOGL', '8.8.8.0/24', 'A-B=C', '', None, True, 75):
+            self.assertEqual(pcap_analyzer.spreadsheet_safe(value), value)
+
     def test_export_replaces_old_results(self):
         with open(os.path.join(self.directory, 'out.json'), 'w') as file:
             file.write('old results')
