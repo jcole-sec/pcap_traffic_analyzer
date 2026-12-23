@@ -58,6 +58,7 @@ LIVE_ROWS = 20      # IPs shown while capturing; the final table has all of them
 MAX_HOSTNAMES = 5   # host names kept for each IP
 MAX_HELLOS = 100    # TLS connections whose first message is waiting for its next packet
 MAX_HELLO_SIZE = 2 ** 14        # bytes of such a message that are kept
+MAX_HELLO_PACKETS = 100         # packets of such a message that are read. Usually there are one to three.
 MAX_PORTS = 50      # ports kept for each IP
 MIN_HOSTNAME_WIDTH = 18
 GOOD_HOSTNAME_WIDTH = 32
@@ -303,7 +304,7 @@ class Traffic:
         self.lock = threading.Lock()    # during a live capture, packets arrive on another thread
         self.ips = {}                   # public IP: its counters
         self.hostnames = {}             # public IP: the names it was looked up or contacted under
-        self.hellos = {}                # TLS connection: where its first message starts, and the pieces by position
+        self.hellos = {}                # TLS connection: where its first message starts, the pieces by position and the packets read
 
     def add(self, packet):
         with self.lock:
@@ -312,10 +313,14 @@ class Traffic:
             size = packet.wirelen or len(packet.original)
             for layer in (IP, IPv6):
                 if layer in packet:
-                    if TCP in packet:
-                        self.learn_server_name(packet[layer], packet[TCP])
                     self.count(packet[layer].src, 'from', port, size, packet.time)
                     self.count(packet[layer].dst, 'to', port, size, packet.time)
+            if TCP in packet:
+                ip = packet[TCP].underlayer     # of several IP layers in a tunnel, the one that TCP belongs to
+                while ip is not None and not isinstance(ip, (IP, IPv6)):
+                    ip = ip.underlayer
+                if ip is not None:
+                    self.learn_server_name(ip, packet[TCP])
             if DNS in packet:
                 try:
                     self.learn_hostnames(packet[DNS])
@@ -361,13 +366,13 @@ class Traffic:
             return
         sequence = tcp.seq + bool(tcp.flags & 2)    # the SYN flag takes one number, before any data
         connection = ip.src, tcp.sport, ip.dst, tcp.dport
-        first, pieces = self.hellos.get(connection, (None, None))
+        first, pieces, packets = self.hellos.get(connection, (None, None, 0))
         position = 0 if first is None else (sequence - first) % 2 ** 32
         if first is None or position > MAX_HELLO_SIZE:
             # The packet may end anywhere, even after the first byte
             if data[:2] != b'\x16\x03'[:len(data)] or not public_address(ip.dst):
                 return      # not the start of a TLS connection to a public IP
-            first, pieces, position = sequence, {}, 0
+            first, pieces, packets, position = sequence, {}, 0, 0
         pieces[position] = max(data, pieces.get(position, b''), key=len)
 
         start = b''
@@ -383,10 +388,11 @@ class Traffic:
         try:
             self.add_hostname(ip.dst, clean_hostname(server_name(message)))
         except IndexError:
-            if unfinished and sum(map(len, pieces.values())) <= MAX_HELLO_SIZE:
+            size = sum(map(len, pieces.values()))
+            if unfinished and size <= MAX_HELLO_SIZE and packets < MAX_HELLO_PACKETS:
                 if len(self.hellos) >= MAX_HELLOS:      # forget the oldest, whose rest probably never came
                     del self.hellos[next(iter(self.hellos))]
-                self.hellos[connection] = first, pieces
+                self.hellos[connection] = first, pieces, packets + 1
 
     def rows(self, limit=None):
         """ Returns what is known about each public IP, with the busiest first """

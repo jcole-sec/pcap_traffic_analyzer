@@ -445,6 +445,12 @@ class AnalyzerTest(unittest.TestCase):
         first[TCP].seq -= 1
         self.assertEqual(self.hostnames(first, second), {'8.8.8.8': ['www.example.com']})
 
+    def test_server_names_in_a_tunnel_belong_to_the_inner_ip(self):
+        inner = tls_packets(client_hello('www.example.com'))[0][IP]
+        self.assertEqual(self.hostnames(LINK / IPv6(src='2001:db8::5', dst='2001:4860:4860::8888') / inner),
+                         {'2001:4860:4860::8888': [], '8.8.8.8': ['www.example.com']})
+        self.assertEqual(self.hostnames(LINK / IP(src='192.168.1.5', dst='1.1.1.1') / inner)['1.1.1.1'], [])
+
     def test_reused_connection_after_an_unfinished_message(self):
         unfinished = tls_packets(client_hello('old.example'), sizes=(60,))[0]
         new = tls_packets(client_hello('new.example'), sizes=(60,), seq=2 ** 31)
@@ -457,7 +463,7 @@ class AnalyzerTest(unittest.TestCase):
             for position in range(7, 30000, 4000):
                 traffic.add(IP(bytes(IP(dst='8.8.8.8') / TCP(sport=port, seq=position) / Raw(b'x' * 4000))))
         self.assertLessEqual(len(traffic.hellos), pcap_analyzer.MAX_HELLOS)
-        for _, pieces in traffic.hellos.values():
+        for _, pieces, _ in traffic.hellos.values():
             self.assertLessEqual(sum(map(len, pieces.values())), pcap_analyzer.MAX_HELLO_SIZE)
 
     def test_saved_lookups_are_used_in_later_runs(self):
@@ -531,6 +537,12 @@ class AnalyzerTest(unittest.TestCase):
         self.assertIn('Could not save the lookup results: disk full', output)
         self.assertEqual(self.row(output, '8.8.8.8')['Country'], 'US')
         self.assertEqual(os.listdir(self.directory), ['a.pcap'], 'no temporary file is left')
+
+    def test_tls_messages_in_too_many_packets_are_given_up(self):
+        hello = client_hello('www.example.com')
+        most = pcap_analyzer.MAX_HELLO_PACKETS
+        self.assertEqual(self.hostnames(*tls_packets(hello, sizes=[1] * most)), {'8.8.8.8': ['www.example.com']})
+        self.assertEqual(self.hostnames(*tls_packets(hello, sizes=[1] * (most + 1))), {'8.8.8.8': []})
 
     def test_damaged_tls_messages_are_ignored(self):
         hello = client_hello('www.example.com')
