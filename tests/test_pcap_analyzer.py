@@ -5,13 +5,18 @@ import gzip
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
 import requests
 from rich.console import Console
+from scapy.error import Scapy_Exception
 from scapy.layers.inet import IP, TCP
 from scapy.layers.inet6 import IPv6
 from scapy.layers.l2 import ARP, Ether
@@ -33,6 +38,37 @@ def response(body, status=200):
     return result
 
 
+class FakeSniffer:
+    """Delivers packets like Scapy's AsyncSniffer, then waits to be stopped or fails."""
+
+    def __init__(self, packets=(), error=None, stops_itself=False):
+        self.packets, self.exception, self.stops_itself = packets, None, stops_itself
+        self.error, self.stopped = error, threading.Event()
+
+    def start(self, interface, on_packet, count):
+        if interface == 'missing0':
+            raise pcap_analyzer.UnknownInterface(interface)
+        self.arguments = (interface, count)
+        self.thread = threading.Thread(target=self.run, args=(on_packet,), daemon=True)
+        self.thread.start()
+        return self
+
+    def run(self, on_packet):
+        for packet in self.packets:
+            on_packet(packet)
+        if self.error:
+            self.exception = self.error
+        elif not self.stops_itself:
+            self.stopped.wait(30)
+
+    def stop(self):
+        if not self.thread.is_alive():
+            raise Scapy_Exception('Not running')
+        self.stop_time = time.monotonic()
+        self.stopped.set()
+        self.thread.join()
+
+
 def ioc(value, confidence=50, **details):
     return {'ioc': value, 'confidence_level': confidence, 'threat_type': 'botnet_cc',
             'malware_alias': 'BokBot,IceID', **details}
@@ -45,6 +81,7 @@ class AnalyzerTest(unittest.TestCase):
         self.directory = directory.name
         self.ripe = response(RIPE)
         self.threatfox = response({'query_status': 'no_result', 'data': 'Your search did not yield any results'})
+        self.delay = 0  # seconds each lookup takes
         self.output = io.StringIO()
         console = Console(file=self.output, width=200)
         environment = {name: value for name, value in os.environ.items() if name != 'THREATFOX_API_KEY'}
@@ -58,6 +95,7 @@ class AnalyzerTest(unittest.TestCase):
 
     def answer(self, method, url, **options):
         self.assertGreater(options['timeout'], 0)
+        time.sleep(self.delay)
         result = self.ripe if url == pcap_analyzer.RIPE_URL else self.threatfox
         if isinstance(result, Exception):
             raise result
@@ -73,10 +111,10 @@ class AnalyzerTest(unittest.TestCase):
             for ip in ips])
         return path
 
-    def run_main(self, *args, key=KEY):
+    def run_main(self, *args, key=KEY, directory=True):
         if key:
             os.environ['THREATFOX_API_KEY'] = key
-        code = pcap_analyzer.main(['-d', self.directory, *args])
+        code = pcap_analyzer.main([*(['-d', self.directory] if directory else []), *args])
         return code, self.output.getvalue()
 
     def cells(self, output, ip):
@@ -133,10 +171,10 @@ class AnalyzerTest(unittest.TestCase):
         pcap = self.write_pcap('a.pcap', '8.8.8.8', '9.9.9.9')
         self.threatfox = response({'query_status': 'ok', 'data': [ioc('8.8.8.8:443', 75)]})
         self.assertEqual(self.export('out.JSON'), [
-            {'pcap': pcap, 'ip': '8.8.8.8', 'packets_from': 0, 'packets_to': 1, 'ripe_checked': True,
+            {'source': pcap, 'ip': '8.8.8.8', 'packets_from': 0, 'packets_to': 1, 'ripe_checked': True,
              'net_range': '8.8.8.0/24', 'net_name': 'GOGL', 'country': 'US', 'threatfox_checked': True,
              'mal_score': 75, 'mal_type': 'botnet_cc', 'mal_alias': 'BokBot,IceID'},
-            {'pcap': pcap, 'ip': '9.9.9.9', 'packets_from': 0, 'packets_to': 1, 'ripe_checked': True,
+            {'source': pcap, 'ip': '9.9.9.9', 'packets_from': 0, 'packets_to': 1, 'ripe_checked': True,
              'net_range': '8.8.8.0/24', 'net_name': 'GOGL', 'country': 'US', 'threatfox_checked': True,
              'mal_score': None, 'mal_type': None, 'mal_alias': None}])
 
@@ -187,6 +225,97 @@ class AnalyzerTest(unittest.TestCase):
             code, output = self.run_main('-o', os.path.join(self.directory, 'out.csv'))
         self.assertEqual(code, 1)
         self.assertIn('disk full', output)
+
+    def capture(self, sniffer, *args, interrupt=True):
+        """Run a live capture, pressing Ctrl+C once the packets have been looked up."""
+        lookup = pcap_analyzer.Enricher.lookup
+        interrupt = [True] if interrupt else []
+        expected = len(pcap_analyzer.get_public_ips(
+            {packet[layer].dst for packet in sniffer.packets for layer in (IP, IPv6) if layer in packet}))
+
+        def lookup_then_interrupt(enricher, ip):
+            result = lookup(enricher, ip)
+            if interrupt and len(enricher.results) == expected:
+                interrupt.clear()
+                raise KeyboardInterrupt
+            return result
+
+        with mock.patch.object(pcap_analyzer, 'start_sniffer', sniffer.start), \
+                mock.patch.object(pcap_analyzer.Enricher, 'lookup', lookup_then_interrupt):
+            return self.run_main('-i', 'eth0', *args, directory=False)
+
+    def packets(self, *pairs):
+        return [Ether() / ARP()] + [
+            Ether() / (IPv6(src=src, dst=dst) if ':' in dst else IP(src=src, dst=dst)) / TCP() for src, dst in pairs]
+
+    def test_live_capture_until_interrupted(self):
+        sniffer = FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8'), ('8.8.8.8', '192.168.1.5'),
+                                           ('192.168.1.5', '8.8.8.8'), ('fe80::1', '2620:fe::fe')))
+        path = os.path.join(self.directory, 'out.json')
+        code, output = self.capture(sniffer, '-o', path)
+        self.assertEqual(code, 0, output)
+        self.assertTrue(sniffer.stopped.is_set())
+        self.assertIn('Capturing on eth0. Press Ctrl+C to stop.', output)
+        self.assertIn('Public IPs from live capture on eth0', output)
+        self.assertEqual(self.cells(output, '8.8.8.8')[1:5], ['1', '2', '8.8.8.0/24', 'GOGL'])
+        self.assertEqual(self.cells(output, '2620:fe::fe')[1:3], ['0', '1'])
+        with open(path, encoding='utf-8') as file:
+            results = json.load(file)
+        self.assertEqual([(r['source'], r['ip'], r['packets_to']) for r in results], [
+            ('live capture on eth0', '8.8.8.8', 2), ('live capture on eth0', '2620:fe::fe', 1)])
+
+    def test_live_capture_with_limits(self):
+        sniffer = FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8')), stops_itself=True)
+        code, output = self.capture(sniffer, '--count', '2', interrupt=False)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(sniffer.arguments, ('eth0', 2))
+        self.assertEqual(self.cells(output, '8.8.8.8')[2], '1')
+        self.output.truncate(0)
+        sniffer = FakeSniffer(self.packets(('192.168.1.5', '9.9.9.9')))
+        code, output = self.capture(sniffer, '--duration', '0.3', interrupt=False)
+        self.assertEqual(code, 0, output)
+        self.assertTrue(sniffer.stopped.is_set())
+        self.assertEqual(self.cells(output, '9.9.9.9')[2], '1')
+
+    def test_slow_lookups_do_not_extend_the_capture(self):
+        sniffer = FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8')))
+        self.delay = 0.6
+        started = time.monotonic()
+        code, output = self.capture(sniffer, '--duration', '0.2', interrupt=False)
+        self.assertEqual(code, 0, output)
+        self.assertLess(sniffer.stop_time - started, 0.6, 'the capture ran until the lookup finished')
+        self.assertEqual(self.cells(output, '8.8.8.8')[2:5], ['1', '8.8.8.0/24', 'GOGL'])
+
+    def test_live_capture_without_rights(self):
+        code, output = self.capture(FakeSniffer(error=PermissionError(1, 'Operation not permitted')))
+        self.assertEqual(code, 1)
+        self.assertIn('Could not capture on eth0', output)
+        self.assertIn('administrator or root rights', output)
+        self.assertNotIn('Public IPs from', output)
+
+    def test_live_capture_keeps_packets_seen_before_a_failure(self):
+        sniffer = FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8')), error=OSError('Network is down'))
+        code, output = self.capture(sniffer, interrupt=False)
+        self.assertEqual(code, 1)
+        self.assertIn('Network is down', output)
+        self.assertEqual(self.cells(output, '8.8.8.8')[2], '1')
+
+    def test_live_capture_options(self):
+        with mock.patch.object(pcap_analyzer, 'start_sniffer', FakeSniffer().start):
+            code, output = self.run_main('-i', 'missing0', directory=False)
+        self.assertEqual(code, 2)
+        self.assertIn('Unknown network interface: missing0', output)
+        for args in (['--count', '5'], ['--duration', '5'], ['-i', 'eth0', '--count', '0'],
+                     ['-i', 'eth0', '--duration', '-1'], ['-i', 'eth0', '-d', self.directory]):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as stop, \
+                    mock.patch('sys.stderr', io.StringIO()):
+                pcap_analyzer.main(args)
+            self.assertEqual(stop.exception.code, 2)
+
+    def test_lists_interfaces(self):
+        with mock.patch.object(pcap_analyzer, 'get_interfaces', return_value=[('eth0', 'eth0'), ('Wi-Fi', 'Intel [AX]')]):
+            code, output = self.run_main('--list-interfaces', directory=False)
+        self.assertEqual((code, output), (0, 'eth0\nWi-Fi  (Intel [AX])\n'))
 
     def test_every_capture_format_is_found(self):
         os.mkdir(os.path.join(self.directory, 'sub'))
@@ -309,6 +438,40 @@ class AnalyzerTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as stop, mock.patch('sys.stderr', io.StringIO()):
             pcap_analyzer.main(['-d', os.path.join(self.directory, 'missing')])
         self.assertEqual(stop.exception.code, 2)
+
+
+@unittest.skipUnless(sys.platform == 'linux' and shutil.which('ip') and os.geteuid() == 0,
+                     'needs root on Linux, ideally in its own network namespace: sudo unshare -n')
+class RealCaptureTest(unittest.TestCase):
+    """Captures real packets from a virtual network cable made for the test."""
+
+    def test_captures_from_an_interface(self):
+        from scapy.sendrecv import sendp
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        subprocess.run(['ip', 'link', 'add', 'pcaptest0', 'type', 'veth', 'peer', 'name', 'pcaptest1'], check=True)
+        self.addCleanup(subprocess.run, ['ip', 'link', 'delete', 'pcaptest0'])
+        for name in ('pcaptest0', 'pcaptest1'):
+            subprocess.run(['ip', 'link', 'set', name, 'up'], check=True)
+        output = os.path.join(directory.name, 'out.json')
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'pcap_analyzer.py')
+        environment = {name: value for name, value in os.environ.items() if name != 'THREATFOX_API_KEY'}
+        process = subprocess.Popen(
+            [sys.executable, script, '-i', 'pcaptest1', '--duration', '4', '-o', output],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=environment)
+        self.addCleanup(process.kill)
+        for line in process.stdout:
+            if 'Capturing on pcaptest1' in line:
+                break
+        link = Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02')
+        sendp([link / IP(src='10.0.0.5', dst='192.0.43.8') / TCP()] * 3
+              + [link / IP(src='192.0.43.8', dst='10.0.0.5') / TCP()] * 2
+              + [link / IPv6(src='fd00::5', dst='2620:fe::fe') / TCP()], iface='pcaptest0', verbose=False)
+        rest, _ = process.communicate(timeout=120)
+        self.assertEqual(process.returncode, 0, rest)
+        with open(output, encoding='utf-8') as file:
+            results = {result['ip']: (result['packets_from'], result['packets_to']) for result in json.load(file)}
+        self.assertEqual(results, {'192.0.43.8': (2, 3), '2620:fe::fe': (0, 1)})
 
 
 if __name__ == '__main__':

@@ -31,3 +31,7 @@ jobs:
 
       - name: Run tests
         run: python -m unittest discover tests
+
+      # In its own network namespace, so the capture sees only the test's packets
+      - name: Test a real capture
+        run: sudo unshare -n env "PATH=$PATH" python -m unittest discover tests -k RealCapture
