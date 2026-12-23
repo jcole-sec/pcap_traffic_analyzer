@@ -18,6 +18,7 @@ import zlib
 from collections import Counter, deque
 
 import requests
+from rich.box import ASCII_DOUBLE_HEAD
 from rich.cells import cell_len
 from rich.console import Console
 from rich.live import Live
@@ -567,7 +568,7 @@ def build_table(source, rows, unused=()):
                           *((column, None) for column in hostname)]:
         widths[column] += max(0, min(room(widths.values()), width(column, limit=limit) - widths[column]))
 
-    table = Table(title=f'Public IPs from {display(source)}', caption=caption)
+    table = Table(title=f'Public IPs from {display(source)}', caption=caption, box=ASCII_DOUBLE_HEAD)
     for column in columns:
         name, _, style, justify, _ = column
         table.add_column(name, style=style, justify=justify, no_wrap=fixed(column), overflow='fold', width=widths[column])
