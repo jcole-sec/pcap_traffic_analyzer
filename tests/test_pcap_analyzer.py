@@ -1,0 +1,187 @@
+"""Run with: python -m unittest discover tests"""
+
+import gzip
+import io
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import requests
+from rich.console import Console
+from scapy.layers.inet import IP, TCP
+from scapy.layers.l2 import ARP, Ether
+from scapy.utils import wrpcap
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pcap_analyzer
+
+KEY = 'test-key'
+RIPE = {'data': {'records': [
+    [{'key': 'NetRange', 'value': '8.8.8.0 - 8.8.8.255'}, {'key': 'CIDR', 'value': '8.8.8.0/24'},
+     {'key': 'NetName', 'value': 'GOGL'}], [], [{'key': 'Country', 'value': 'US'}]]}}
+
+
+def response(body, status=200):
+    result = requests.Response()
+    result.status_code = status
+    result._content = body if isinstance(body, bytes) else requests.compat.json.dumps(body).encode()
+    return result
+
+
+def ioc(value, confidence=50, **details):
+    return {'ioc': value, 'confidence_level': confidence, 'threat_type': 'botnet_cc',
+            'malware_alias': 'BokBot,IceID', **details}
+
+
+class AnalyzerTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+        self.ripe = response(RIPE)
+        self.threatfox = response({'query_status': 'no_result', 'data': 'Your search did not yield any results'})
+        self.output = io.StringIO()
+        console = Console(file=self.output, width=200)
+        environment = {name: value for name, value in os.environ.items() if name != 'THREATFOX_API_KEY'}
+        for patch in (mock.patch.object(pcap_analyzer, 'console', console),
+                      mock.patch.dict(os.environ, environment, clear=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch('requests.request', side_effect=self.answer)
+        self.request = patch.start()
+        self.addCleanup(patch.stop)
+
+    def answer(self, method, url, **options):
+        self.assertGreater(options['timeout'], 0)
+        result = self.ripe if url == pcap_analyzer.RIPE_URL else self.threatfox
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def write_pcap(self, name, *ips):
+        path = os.path.join(self.directory, name)
+        # Without explicit MAC addresses, Scapy would ask the local network for them
+        link = Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02')
+        wrpcap(path, [link / ARP()] + [link / IP(src='192.168.1.5', dst=ip) / TCP() for ip in ips])
+        return path
+
+    def run_main(self, key=KEY):
+        if key:
+            os.environ['THREATFOX_API_KEY'] = key
+        code = pcap_analyzer.main(['-d', self.directory])
+        return code, self.output.getvalue()
+
+    def row(self, output, ip):
+        line = next(line for line in output.splitlines() if f' {ip} ' in line)
+        return [cell.strip() for cell in line.strip('│').split('│')]
+
+    def test_shows_enriched_ips(self):
+        self.write_pcap('a.pcap', '8.8.8.8')
+        self.threatfox = response({'query_status': 'ok', 'data': [ioc('8.8.8.8:443', 75)]})
+        code, output = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.row(output, '8.8.8.8'),
+                         ['8.8.8.8', '8.8.8.0/24', 'GOGL', 'US', '75', 'botnet_cc', 'BokBot,IceID'])
+        self.assertEqual(self.request.call_args_list[0].kwargs['headers'], {'Auth-Key': KEY})
+        self.assertNotIn(KEY, output)
+
+    def test_only_public_ips_are_looked_up(self):
+        ips = pcap_analyzer.get_public_ips({
+            '10.0.0.1', '172.16.0.1', '192.168.1.1', '127.0.0.1', '169.254.1.1', '0.0.0.0', '100.64.0.1',
+            '224.0.0.251', '239.255.255.250', '255.255.255.255', '203.0.113.9', '9.9.9.9', '100.0.0.1'})
+        self.assertEqual(ips, ['9.9.9.9', '100.0.0.1'])
+
+    def test_missing_key_is_explained_and_not_reported_as_clean(self):
+        self.write_pcap('a.pcap', '8.8.8.8')
+        code, output = self.run_main(key=None)
+        self.assertEqual(code, 0)
+        self.assertIn('THREATFOX_API_KEY is not set', output)
+        self.assertEqual(self.row(output, '8.8.8.8')[3:], ['US', '?', '?', '?'])
+        self.assertEqual(self.request.call_count, 1)
+
+    def test_no_match_differs_from_failure(self):
+        self.write_pcap('a.pcap', '8.8.8.8')
+        self.assertEqual(self.row(self.run_main()[1], '8.8.8.8')[4:], ['-', '-', '-'])
+
+    def test_threatfox_failures_do_not_stop_the_run(self):
+        for failure, message in (
+                (response({'error': 'Unauthorized'}, 401), 'ThreatFox answered with HTTP 401'),
+                (response({'query_status': 'illegal_search_term'}), 'ThreatFox did not accept the query'),
+                (response(b'<html>'), 'ThreatFox lookup failed'),
+                (response([]), 'ThreatFox sent an unexpected answer'),
+                (requests.Timeout(), 'ThreatFox lookup failed (Timeout)')):
+            with self.subTest(message=message):
+                self.output.seek(0)
+                self.output.truncate()
+                self.write_pcap('a.pcap', '8.8.8.8', '9.9.9.9')
+                self.threatfox = failure
+                code, output = self.run_main()
+                self.assertEqual(code, 0)
+                self.assertEqual(output.count(message), 1)
+                for ip in ('8.8.8.8', '9.9.9.9'):
+                    self.assertEqual(self.row(output, ip)[1:], ['8.8.8.0/24', 'GOGL', 'US', '?', '?', '?'])
+                self.assertNotIn(KEY, output)
+
+    def test_ripe_problems_do_not_stop_the_run(self):
+        for answer, expected in ((response({'data': {'records': []}}), '-'), (response(b'', 500), '?'),
+                                 (response({'data': None}), '?'), (requests.ConnectionError(), '?')):
+            with self.subTest(expected=expected):
+                self.output.seek(0)
+                self.output.truncate()
+                self.write_pcap('a.pcap', '8.8.8.8')
+                self.ripe = answer
+                self.assertEqual(self.row(self.run_main()[1], '8.8.8.8')[1:4], [expected] * 3)
+
+    def test_threatfox_ignores_longer_addresses(self):
+        self.threatfox = response({'query_status': 'ok', 'data': [
+            ioc('8.8.8.80:443', 100), ioc('18.8.8.8:443', 100), ioc('8.8.8.8.9', 100)]})
+        self.assertEqual(pcap_analyzer.threatfox_lookup('8.8.8.8', KEY), ('-', '-', '-'))
+
+    def test_threatfox_shows_the_most_certain_match(self):
+        self.threatfox = response({'query_status': 'ok', 'data': [
+            ioc('8.8.8.8:443', 50), ioc('http://8.8.8.8/x', 100, malware_alias=None, malware_printable='Cobalt Strike'),
+            ioc('8.8.8.8:80', None)]})
+        self.assertEqual(pcap_analyzer.threatfox_lookup('8.8.8.8', KEY), ('100', 'botnet_cc', 'Cobalt Strike'))
+
+    def test_each_ip_is_looked_up_once(self):
+        self.write_pcap('a.pcap', '8.8.8.8', '8.8.8.8')
+        self.write_pcap('b.pcap', '8.8.8.8')
+        self.run_main()
+        self.assertEqual(self.request.call_count, 2)  # one per service
+
+    def test_compressed_pcap(self):
+        with open(self.write_pcap('a.pcap', '8.8.8.8'), 'rb') as file:
+            content = gzip.compress(file.read())
+        with open(os.path.join(self.directory, 'a.pcap'), 'wb') as file:
+            file.write(content)
+        code, output = self.run_main()
+        self.assertEqual((code, self.row(output, '8.8.8.8')[2]), (0, 'GOGL'))
+
+    def test_unreadable_pcap_does_not_stop_the_others(self):
+        with open(os.path.join(self.directory, 'a.pcap'), 'wb') as file:
+            file.write(b'not a capture file, just text')
+        open(os.path.join(self.directory, 'b.pcap'), 'wb').close()
+        self.write_pcap('c.pcap', '8.8.8.8')
+        code, output = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertEqual(output.count('Could not read'), 2)
+        self.assertEqual(self.row(output, '8.8.8.8')[2], 'GOGL')
+
+    def test_text_from_outside_is_not_formatted(self):
+        self.write_pcap('[bold]a.pcap', '8.8.8.8')
+        self.ripe = response({'data': {'records': [[{'key': 'netname', 'value': '[link=x]NAME[/link]'}]]}})
+        output = self.run_main()[1]
+        self.assertIn('[bold]a.pcap', output)
+        self.assertEqual(self.row(output, '8.8.8.8')[2], '[link=x]NAME[/link]')
+
+    def test_empty_and_missing_directories(self):
+        self.assertIn('No PCAPs found', self.run_main()[1])
+        with self.assertRaises(SystemExit) as stop, mock.patch('sys.stderr', io.StringIO()):
+            pcap_analyzer.main(['-d', os.path.join(self.directory, 'missing')])
+        self.assertEqual(stop.exception.code, 2)
+
+
+if __name__ == '__main__':
+    unittest.main()
