@@ -54,7 +54,7 @@ Data returned includes:
 - Threatfox's malware type classification (e.g., `botnet_cc`, `payload_delivery`, ...)
 - Threatfox's malware alias or common name (e.g., `Bokbot`, `CobaltStrike`, ...)
 
-A narrow terminal window shows fewer columns, so that those it shows are never cut off. The network range and the byte counts are left out first, then the ports and packet counts, and the lookup results last. The line below the table names the hidden columns. A very long host name is shortened with `…`. Files saved with `--output` always have everything.
+A narrow terminal window shows fewer columns, so that those it shows are never cut off. The network range and the byte counts are left out first, then the ports and packet counts, and the lookup results last. The line below the table names the hidden columns. A very long host name is shortened and ends in three dots. Files saved with `--output` always have everything.
 
 Up to four lookups run at the same time. If a service is busy or the connection drops, the lookup is tried up to two more times. A service that keeps failing gets one try per IP until it answers again.
 

@@ -41,7 +41,7 @@ BUSY_STATUSES = (429, 500, 502, 503, 504)
 MAX_RETRY_DELAY = 30    # seconds; if a service asks for more, the lookup fails instead
 NO_RESULT = '-'     # the service has no data
 NOT_CHECKED = '?'   # the lookup failed or was skipped, so nothing is known
-FORMULA_STARTS = tuple('=+-@＝＋－＠')     # including the full-width forms
+FORMULA_STARTS = tuple('=+-@\uff1d\uff0b\uff0d\uff20')     # including the full-width forms of these four signs
 LIVE_ROWS = 20      # IPs shown while capturing; the final table has all of them
 MAX_HOSTNAMES = 5   # host names kept for each IP
 MAX_PORTS = 50      # ports kept for each IP
@@ -512,7 +512,7 @@ def display(value, shown=1, width=None):
         more = f' +{len(value) - shown}' if len(value) > shown else ''
         value = ', '.join(value[:shown])
         if width is not None and len(value) + len(more) > width:
-            value = value[:max(width - len(more) - 1, 1)] + '…'
+            value = value[:max(width - len(more) - 3, 1)] + '...'
         value = value + more or NO_RESULT
     return escape(''.join(character if character.isprintable() else ' ' for character in str(value)))
 

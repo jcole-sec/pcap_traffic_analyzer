@@ -40,6 +40,12 @@ def response(body, status=200):
     return result
 
 
+# The lines of the tables that Rich draws. Windows and Linux terminals get different ones.
+HEAVY, LIGHT = '\u2503', '\u2502'                  # the upright lines of the headings and of the rows
+TOP_LEFT = ('\u250f', '\u250c')                    # where a table starts
+HEADING_END = ('\u2521', '\u251c')                 # where the line below the headings starts
+TABLE_STARTS = (*TOP_LEFT, *HEADING_END, HEAVY, LIGHT, '\u2514')   # how any line of a table starts
+
 LOADED = datetime.datetime.now(datetime.timezone.utc)
 LINK = Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02')  # without it, Scapy asks the network for addresses
 
@@ -167,16 +173,16 @@ class AnalyzerTest(unittest.TestCase):
         """The cells of every table row, starting with the headings. The lines differ between terminals."""
         rows, headings, in_headings = [], None, False
         for line in output.splitlines():
-            cells = [cell.strip() for cell in line.replace('┃', '│').strip('│').split('│')]
-            if line.startswith(('┏', '┌')):
+            cells = [cell.strip() for cell in line.replace(HEAVY, LIGHT).strip(LIGHT).split(LIGHT)]
+            if line.startswith(TOP_LEFT):
                 in_headings, headings = True, None
-            elif line.startswith(('┡', '├')):
+            elif line.startswith(HEADING_END):
                 in_headings = False
                 rows.append(headings)
-            elif line.startswith(('┃', '│')) and in_headings:
+            elif line.startswith((HEAVY, LIGHT)) and in_headings:
                 # Headings can take two lines
                 headings = [' '.join(filter(None, parts)) for parts in zip(headings or [''] * len(cells), cells)]
-            elif line.startswith('│'):
+            elif line.startswith(LIGHT):
                 rows.append(cells)
         return rows
 
@@ -263,17 +269,17 @@ class AnalyzerTest(unittest.TestCase):
         self.write_pcap('a.pcap', '8.8.8.8')
         self.write_pcap('b.pcap', '9.9.9.9')
         self.ripe = response({'data': {'records': [[
-            {'key': 'netname', 'value': '=HYPERLINK("x","Größe, 1")'}, {'key': 'country', 'value': '@SUM(1)'}]]}})
+            {'key': 'netname', 'value': '=HYPERLINK("x","Gr\u00f6\u00dfe, 1")'}, {'key': 'country', 'value': '@SUM(1)'}]]}})
         results = self.export('out.csv')
         self.assertEqual([result['ip'] for result in results], ['8.8.8.8', '9.9.9.9'])
-        self.assertEqual(results[0]['net_name'], '\'=HYPERLINK("x","Größe, 1")')
+        self.assertEqual(results[0]['net_name'], '\'=HYPERLINK("x","Gr\u00f6\u00dfe, 1")')
         self.assertEqual(results[0]['country'], "'@SUM(1)")
         self.assertEqual(results[0]['net_range'], '')
-        self.assertEqual(self.export('out.json')[0]['net_name'], '=HYPERLINK("x","Größe, 1")')
+        self.assertEqual(self.export('out.json')[0]['net_name'], '=HYPERLINK("x","Gr\u00f6\u00dfe, 1")')
 
     def test_formulas_are_recognized(self):
         for start in ('', ' ', '\t', '\r', '\n', '\r\n', '\xa0'):
-            for sign in '=+-@＝＋－＠':
+            for sign in '=+-@\uff1d\uff0b\uff0d\uff20':  # also the full-width forms
                 text = f'{start}{sign}1+1'
                 self.assertEqual(pcap_analyzer.spreadsheet_safe(text), f"'{text}")
         for value in ('GOGL', '8.8.8.0/24', 'A-B=C', '', None, True, 75):
@@ -337,13 +343,13 @@ class AnalyzerTest(unittest.TestCase):
                 self.assertLessEqual(max(len(line) for line in output.splitlines()), width)
                 row = self.row(output, ip)
                 shown = row.pop('Hostname')
-                self.assertEqual(shown, long_name + ' +1' if width == 500 else long_name[:len(shown) - 4] + '… +1')
+                self.assertEqual(shown, long_name + ' +1' if width == 500 else long_name[:len(shown) - 6] + '... +1')
                 self.assertGreaterEqual(len(shown), 18)
                 self.assertEqual(self.row(output, '8.8.8.8')['Hostname'], 'short.example')
                 # Whatever else is shown is shown whole, and the rest is named below the table
                 self.assertEqual(row.pop('IP'), ip)
                 self.assertEqual(row.get('Pkts To', '1'), '1')
-                self.assertNotIn('…', ''.join([*row, *row.values()]))
+                self.assertNotIn('...', ''.join([*row, *row.values()]))
                 self.assertEqual('also shows' in output, len(row) + 2 < len(pcap_analyzer.COLUMNS))
                 shown_columns.append(len(row) + 2)
         self.assertEqual(shown_columns, sorted(shown_columns), 'a wider terminal shows more')
@@ -442,7 +448,7 @@ class AnalyzerTest(unittest.TestCase):
                     output = self.run_main()[1]
                 self.assertEqual(list(self.row(output, '8.8.8.8')), columns)
                 self.assertEqual(self.row(output, '8.8.8.8').get('Hostname', 'a-long-host-name.')[:17], 'a-long-host-name.')
-                self.assertLessEqual(max(len(line) for line in output.splitlines() if line[:1] in '┏┃┡│└┌├'), width)
+                self.assertLessEqual(max(len(line) for line in output.splitlines() if line[:1] in TABLE_STARTS), width)
                 self.assertEqual('A wider window or --output also shows' in ' '.join(output.split()), hidden is not None)
                 self.assertIn(hidden or 'not checked', ' '.join(output.split()))
 
@@ -863,6 +869,27 @@ class RealCaptureTest(unittest.TestCase):
             '--filter', 'udp port 53', '--count', '2', '--duration', '20', '--no-lookup')
         self.assertEqual({ip: result['packets_to'] for ip, result in results.items()}, {'192.0.43.9': 2})
         self.assertEqual(results['192.0.43.9']['source'], 'live capture on pcaptest1, filter: udp port 53')
+
+
+class RepositoryTest(unittest.TestCase):
+    def test_text_files_are_plain_ascii(self):
+        """No emoji or special symbols. A character that the code needs is written as an escape, such as \\uff1d."""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        checked = []
+        for folder, folders, files in os.walk(root):
+            folders[:] = [name for name in folders if name not in ('.git', 'samples', 'assets', '__pycache__')
+                          and not name.endswith('_cache') and 'venv' not in name]
+            for name in files:
+                if name.lower().endswith(('.py', '.md', '.txt', '.yml', '.yaml', '.toml', '.cfg', '.gitignore')):
+                    path = os.path.join(folder, name)
+                    with open(path, encoding='utf-8') as file:
+                        lines = file.read().splitlines()
+                    found = [f'line {number}: {line.strip()[:60]!a}' for number, line in enumerate(lines, 1)
+                             if not line.isascii()]
+                    self.assertEqual(found, [], os.path.relpath(path, root))
+                    checked.append(name)
+        self.assertIn('pcap_analyzer.py', checked)
+        self.assertIn('readme.md', [name.lower() for name in checked])
 
 
 if __name__ == '__main__':
