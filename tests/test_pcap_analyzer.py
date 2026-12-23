@@ -18,7 +18,7 @@ import requests
 from rich.console import Console
 from scapy.error import Scapy_Exception
 from scapy.layers.dns import DNS, DNSQR, DNSRR
-from scapy.layers.inet import IP, TCP, UDP
+from scapy.layers.inet import ICMP, IP, TCP, UDP
 from scapy.layers.inet6 import IPv6
 from scapy.layers.l2 import ARP, Ether
 from scapy.utils import wrpcap, wrpcapng
@@ -168,7 +168,7 @@ class AnalyzerTest(unittest.TestCase):
         code, output = self.run_main()
         self.assertEqual(code, 0)
         self.assertEqual(self.row(output, '8.8.8.8'), {
-            'IP': '8.8.8.8', 'Hostname': '-', 'Pkts From': '0', 'Pkts To': '1', 'Net Range': '8.8.8.0/24',
+            'IP': '8.8.8.8', 'Hostname': '-', 'Ports': '20/tcp', 'Pkts From': '0', 'Pkts To': '1', 'Net Range': '8.8.8.0/24',
             'Net Name': 'GOGL', 'Country': 'US', 'Mal Score': '75', 'Mal Type': 'botnet_cc',
             'Mal Alias': 'BokBot,IceID'})
         self.assertEqual(self.request.call_args_list[0].kwargs['headers'], {'Auth-Key': KEY})
@@ -209,10 +209,11 @@ class AnalyzerTest(unittest.TestCase):
         pcap = self.write_pcap('a.pcap', '8.8.8.8', '9.9.9.9')
         self.threatfox = response({'query_status': 'ok', 'data': [ioc('8.8.8.8:443', 75)]})
         self.assertEqual(self.export('out.JSON'), [
-            {'source': pcap, 'ip': '8.8.8.8', 'hostnames': [], 'packets_from': 0, 'packets_to': 1,
+            {'source': pcap, 'ip': '8.8.8.8', 'hostnames': [], 'ports': ['20/tcp'], 'packets_from': 0, 'packets_to': 1,
              'ripe_checked': True, 'net_range': '8.8.8.0/24', 'net_name': 'GOGL', 'country': 'US',
              'threatfox_checked': True, 'mal_score': 75, 'mal_type': 'botnet_cc', 'mal_alias': 'BokBot,IceID'},
-            {'source': pcap, 'ip': '9.9.9.9', 'hostnames': [], 'packets_from': 0, 'packets_to': 1, 'ripe_checked': True,
+            {'source': pcap, 'ip': '9.9.9.9', 'hostnames': [], 'ports': ['20/tcp'], 'packets_from': 0, 'packets_to': 1,
+             'ripe_checked': True,
              'net_range': '8.8.8.0/24', 'net_name': 'GOGL', 'country': 'US', 'threatfox_checked': True,
              'mal_score': None, 'mal_type': None, 'mal_alias': None}])
 
@@ -299,6 +300,28 @@ class AnalyzerTest(unittest.TestCase):
         output = self.output.getvalue()
         self.assertEqual(self.row(output, '8.8.8.8')['Hostname'], 'n0.example +4')
         self.assertEqual(self.row(output, '9.9.9.9')['Hostname'], '=bad?[31m[bold]?name?.example')
+
+    def test_shows_the_ports_used_with_each_ip(self):
+        def packets(layer, service, count, ip='8.8.8.8'):
+            # Both directions: the service port is the same, whoever sends
+            return [LINK / IP(src='192.168.1.5', dst=ip) / layer(sport=50000 + number, dport=service)
+                    for number in range(count)] + [
+                    LINK / IP(src=ip, dst='192.168.1.5') / layer(sport=service, dport=60000)]
+        self.write_pcap('a.pcap', more=[
+            *packets(TCP, 443, 5), *packets(TCP, 8080, 1), *packets(UDP, 443, 2), *packets(UDP, 53, 2),
+            *packets(TCP, 22, 1), *packets(TCP, 44271, 3, ip='9.9.9.9'),
+            LINK / IP(src='192.168.1.5', dst='1.1.1.1') / ICMP(), LINK / IPv6(src='fe80::1', dst='2620:fe::fe') / UDP(sport=50000, dport=123),
+            *[LINK / IP(src='100.0.0.1', dst='192.168.1.5') / TCP(sport=40000, dport=port) for port in range(1, 201)]])
+        results = {result['ip']: result['ports'] for result in self.export('out.json')}
+        self.assertEqual(results['8.8.8.8'], ['443/tcp', '53/udp', '443/udp', '22/tcp', '8080/tcp'])
+        self.assertEqual(results['9.9.9.9'], ['44271/tcp'])
+        self.assertEqual((results['1.1.1.1'], results['2620:fe::fe']), ([], ['123/udp']))
+        self.assertEqual(results['100.0.0.1'], [f'{port}/tcp' for port in range(1, 51)], 'a scan is cut off')
+        output = self.output.getvalue()
+        self.assertEqual([self.row(output, ip)['Ports'] for ip in ('8.8.8.8', '9.9.9.9', '1.1.1.1')],
+                         ['443/tcp, 53/udp, 443/udp +2', '44271/tcp', '-'])
+        saved = {result['ip']: result['ports'] for result in self.export('out.csv')}
+        self.assertEqual(saved['8.8.8.8'], '443/tcp 53/udp 443/udp 22/tcp 8080/tcp')
 
     def test_live_capture_shows_hostnames(self):
         sniffer = FakeSniffer([dns_answer('example.com', '8.8.8.8'), *self.packets(('192.168.1.5', '8.8.8.8'))])
