@@ -610,6 +610,34 @@ class AnalyzerTest(unittest.TestCase):
         self.assertEqual(self.row(output, '8.8.8.8')['Country'], 'US')
         self.assertEqual(os.listdir(self.directory), ['a.pcap'], 'no temporary file is left')
 
+    def test_shows_the_host_names_of_http_requests(self):
+        for request, expected in (
+                (b'GET / HTTP/1.1\r\nHost: www.Example.com\r\n\r\n', ['www.example.com']),
+                (b'POST /a?b=c HTTP/1.0\r\nAccept: */*\r\nhOST:example.com:8080 \r\nContent-Length: 0\r\n', ['example.com']),
+                (b'OPTIONS * HTTP/1.1\r\nHost: example.com.\r\n', ['example.com']),
+                (b'GET / HTTP/1.1\r\nHost: 8.8.8.8\r\n\r\n', []),
+                (b'GET / HTTP/1.1\r\nHost: [2001:db8::1]:80\r\n\r\n', []),
+                (b'GET / HTTP/1.1\r\nHost: \x1b[31m.example.com\r\n\r\n', []),
+                (b'GET / HTTP/1.1\r\nHost: www.exam', []),                             # cut off
+                (b'POST / HTTP/1.1\r\nX: y\r\n\r\nHost: example.com\r\n', []),          # not in the header
+                (b'GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n', []),   # to a proxy
+                (b'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n', []),
+                (b'HTTP/1.1 200 OK\r\nHost: example.com\r\n\r\n', [])):
+            with self.subTest(request=request):
+                self.assertEqual(self.hostnames(*tls_packets(request)), {'8.8.8.8': expected})
+
+    def test_every_request_of_an_http_connection_is_read(self):
+        packets = [packet for number in range(3) for packet in tls_packets(
+            b'GET / HTTP/1.1\r\nHost: %d.example.com\r\n\r\n' % number, seq=1000 + 100 * number)]
+        self.assertEqual(self.hostnames(*packets), {'8.8.8.8': [f'{number}.example.com' for number in range(3)]})
+
+    def test_long_requests_do_not_take_long(self):
+        start = time.monotonic()
+        for request in (b'GET /' + b' HTTP/1.1' * 7000, b'GET / HTTP/1.1\r\n' + b'Host:\r\n' * 8000,
+                        b'GET / HTTP/1.1\r\nHost: ' + b'a' * 60000, b'GET / HTTP/1.1\r\n' + b'a\r\n' * 20000):
+            self.assertIsNone(pcap_analyzer.HTTP_REQUEST.match(request))
+        self.assertLess(time.monotonic() - start, 1)
+
     def test_new_connections_with_the_same_ports_start_again(self):
         old = tls_packets(client_hello('old.example.com'), sizes=[50], seq=1000)[0]
         new = client_hello('www.example.com')
