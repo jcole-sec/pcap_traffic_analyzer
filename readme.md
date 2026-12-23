@@ -80,6 +80,13 @@ pip3 install -r requirements.txt
 
 Requires Python 3.10 or later.
 
+Instead of cloning the repository, you can download `pcap_analyzer.py` and `requirements.txt` from the [latest release](https://github.com/jcole-sec/pcap_traffic_analyzer/releases/latest). Each release also has a `SHA256SUMS` file to check the downloads with:
+
+```
+sha256sum --check SHA256SUMS
+python3 pcap_analyzer.py --version
+```
+
 To check IPs against ThreatFox, get a free key from [auth.abuse.ch](https://auth.abuse.ch/) and set it as an environment variable. Don't save it in this repository.
 
 ```
@@ -94,6 +101,7 @@ $env:THREATFOX_API_KEY = "<your key>"      # PowerShell
 usage: pcap_analyzer.py [-h] [-d DIRECTORY | -i INTERFACE | --list-interfaces]
                         [--duration SECONDS] [--count PACKETS]
                         [--filter EXPRESSION] [--no-lookup] [-o FILE]
+                        [--version]
 
 pcap_analyzer.py is a script that will:
     * recurse through a provided directory to identify pcaps,
@@ -118,6 +126,7 @@ options:
   -o FILE, --output FILE
                         Also save the results to a .csv or .json file.
                         An existing file is replaced.
+  --version             show program's version number and exit
 
 Set THREATFOX_API_KEY to check the IPs against ThreatFox.
 A free key is available from https://auth.abuse.ch/
@@ -162,6 +171,10 @@ One more test captures real packets from a virtual interface. It is skipped unle
 ```
 sudo unshare -n python3 -m unittest discover tests -k RealCapture
 ```
+
+### Releases
+
+Releases are made by the `Release` workflow, which is started by hand in the Actions tab. It raises the version number (patch, minor or major), runs all tests on that version, and only then commits the version, tags it and publishes the release. With `dry_run` it does everything except publishing.
 
 ## Demonstration
 

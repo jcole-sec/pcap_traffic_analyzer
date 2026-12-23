@@ -7,6 +7,7 @@ import gzip
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -571,6 +572,15 @@ class AnalyzerTest(unittest.TestCase):
             pcap_analyzer.check_filter('tcp', interface)
         with mock.patch('scapy.arch.common.compile_filter', side_effect=OSError('no rights')):
             pcap_analyzer.check_filter('tcp', interface)
+
+    def test_shows_its_version(self):
+        # The release workflow relies on this form of the version and of the line that sets it
+        self.assertRegex(pcap_analyzer.__version__, r'^[0-9]+\.[0-9]+\.[0-9]+$')
+        with open(pcap_analyzer.__file__, encoding='utf-8') as file:
+            self.assertEqual(len(re.findall(r"(?m)^__version__ = '[0-9.]+'", file.read())), 1)
+        with mock.patch('sys.stdout', io.StringIO()) as shown, self.assertRaises(SystemExit) as stop:
+            pcap_analyzer.main(['--version'])
+        self.assertEqual((stop.exception.code, shown.getvalue()), (0, f'pcap_analyzer.py {pcap_analyzer.__version__}\n'))
 
     def test_lists_interfaces(self):
         with mock.patch.object(pcap_analyzer, 'get_interfaces', return_value=[('eth0', 'eth0'), ('Wi-Fi', 'Intel [AX]')]):
