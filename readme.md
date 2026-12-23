@@ -158,7 +158,7 @@ With `--cache FILE`, lookup results are kept in a file and used again in later r
 python3 pcap_analyzer.py -d samples/ --cache lookups.json
 ```
 
-Results from ThreatFox are used for a day and those from RIPE for a week. Failed lookups are not kept. The file contains the IPs that were looked up, but no key. If the file exists and is something else, it is not touched and the exit code is 2.
+Results from ThreatFox are used for a day and those from RIPE for a week. Saved results from ThreatFox are also used if no key is set. Failed lookups are not kept. The file contains the IPs that were looked up, but no key. If the file exists and is something else, it is not touched and the exit code is 2.
 
 ### Saving results
 

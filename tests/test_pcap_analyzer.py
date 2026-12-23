@@ -490,6 +490,20 @@ class AnalyzerTest(unittest.TestCase):
                 self.run_main('--cache', cache)
                 self.assertEqual(self.request.call_count, requests_expected)
 
+    def test_saved_threat_reports_are_used_without_a_key(self):
+        self.write_pcap('a.pcap', '8.8.8.8')
+        cache = os.path.join(self.directory, 'lookups.json')
+        expected = self.row(self.run_main('--cache', cache)[1], '8.8.8.8')
+        self.write_pcap('a.pcap', '8.8.8.8', '1.1.1.1')
+        self.output.truncate(0)
+        self.output.seek(0)
+        self.request.reset_mock()
+        del os.environ['THREATFOX_API_KEY']
+        output = self.run_main('--cache', cache, key=None)[1]
+        self.assertEqual([call.args[1] for call in self.request.call_args_list], [pcap_analyzer.RIPE_URL])
+        self.assertEqual(self.row(output, '8.8.8.8'), expected)
+        self.assertEqual(self.row(output, '1.1.1.1')['Mal Score'], pcap_analyzer.NOT_CHECKED)
+
     def test_failed_lookups_are_not_saved(self):
         self.write_pcap('a.pcap', '8.8.8.8')
         cache = os.path.join(self.directory, 'lookups.json')

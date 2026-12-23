@@ -598,12 +598,12 @@ class Enricher:
         if not known:
             console.print(f'[yellow]\\[!] {escape(problem)}. Affected IPs show "{NOT_CHECKED}".[/yellow]')
 
+    def saved_result(self, service, ip):
+        """ Returns a result from an earlier run, or None """
+        with self.changed:
+            return self.saved.get(service, ip) if self.saved else None
+
     def attempt(self, service, lookup, ip, *args):
-        if self.saved:
-            with self.changed:
-                result = self.saved.get(service, ip)
-            if result:
-                return result
         # A service that is failing gets one try per IP until it answers again. Otherwise every IP
         # would wait for the retries when there is no connection.
         try:
@@ -620,11 +620,14 @@ class Enricher:
 
     def lookup(self, ip):
         """ Returns what the services know about an IP """
-        threat = (NOT_CHECKED,) * 3
-        if self.threatfox_key:
+        # Saved results from ThreatFox can be used without a key too
+        threat, network = self.saved_result('threatfox', ip), self.saved_result('ripe', ip)
+        if not threat and self.threatfox_key:
             threat = self.attempt('threatfox', threatfox_lookup, ip, self.threatfox_key)
-        network = self.attempt('ripe', ripe_lookup, ip) if self.ripe else (NOT_CHECKED,) * 3
-        return (*network, *threat)
+        if not network and self.ripe:
+            network = self.attempt('ripe', ripe_lookup, ip)
+        unknown = (NOT_CHECKED,) * 3
+        return *(network or unknown), *(threat or unknown)
 
     def start(self, ip):
         """ Starts looking up an IP in the background, unless that was done before """
@@ -683,7 +686,8 @@ class Enricher:
 
     def unused_fields(self):
         """ Returns the fields that no lookup fills in, so the table can leave them out """
-        return (() if self.ripe else LOOKUP_FIELDS[:3]) + (() if self.threatfox_key else LOOKUP_FIELDS[3:])
+        threatfox = self.threatfox_key or (self.saved and self.saved.results['threatfox'])
+        return (() if self.ripe else LOOKUP_FIELDS[:3]) + (() if threatfox else LOOKUP_FIELDS[3:])
 
     def describe(self, row):
         """ Returns the row with the lookup results that are known so far """
@@ -837,7 +841,7 @@ def make_enricher(args):
         return Enricher(None, ripe=False)
     key = os.environ.get(THREATFOX_KEY_VARIABLE, '').strip()
     if not key:
-        console.print(f'[yellow]\\[!] {THREATFOX_KEY_VARIABLE} is not set, so the IPs are not checked for malware.[/yellow]')
+        console.print(f'[yellow]\\[!] {THREATFOX_KEY_VARIABLE} is not set, so ThreatFox is not asked about the IPs.[/yellow]')
     return Enricher(key, saved=args.saved)
 
 
