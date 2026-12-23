@@ -178,7 +178,37 @@ Releases are made by the `Release` workflow, which is started by hand in the Act
 
 ## Demonstration
 
-![Screenshot](assets/pcap_analyzer_demo-1.png)
+The output for one of the sample captures, with an API key for ThreatFox:
+
+```
+$ python3 pcap_analyzer.py -d samples/
+...
+[*] Processing PCAP: samples/2023-03-24-IcedID.pcap
+
+Working... ---------------------------------------- 100% 0:00:11
+
+                                     Public IPs from samples/2023-03-24-IcedID.pcap
++----------------+---------------------------+------+------+--------------+---------+-------+-----------+--------------+
+|                |                           | Pkts | Pkts |              |         | Mal   |           |              |
+| IP             | Hostname                  | From |   To | Net Name     | Country | Score | Mal Type  | Mal Alias    |
++================+===========================+======+======+==============+=========+=======+===========+==============+
+| 31.220.50.207  | voiceinfosys.net          | 3102 | 1484 | HOSTINGER-HO | US      | 100   | botnet_cc | Agentemis,BE |
+|                |                           |      |      | STING        |         |       |           | ACON,CobaltS |
+|                |                           |      |      |              |         |       |           | trike,cobeac |
+|                |                           |      |      |              |         |       |           | on           |
+| 195.20.17.21   | gabrikxuira.com +1        | 1535 |  245 | EE-BLUEVPS-2 | IL      | 90    | botnet_cc | BokBot,IceID |
+|                |                           |      |      | 0221010      |         |       |           |              |
+| 206.166.251.62 | liguspotforsit.com        |  534 |   60 | BLNETWORKS-0 | US      | 75    | botnet_cc | BokBot,IceID |
+|                |                           |      |      | 1            |         |       |           |              |
+| 142.250.68.10  | firebasestorage.google... |  297 |  120 | GOOGLE       | US      | -     | -         | -            |
+| 193.239.85.16  | -                         |   93 |   84 | RO-M247RO    | RO      | 50    | botnet_cc | BokBot,IceID |
+| 5.230.73.157   | qonavlecher.com           |   49 |   46 | DE-GHOSTNET- | DE      | 75    | botnet_cc | BokBot,IceID |
+|                |                           |      |      | FRA-GN-HOSTI |         |       |           |              |
+|                |                           |      |      | NG-VPS       |         |       |           |              |
++----------------+---------------------------+------+------+--------------+---------+-------+-----------+--------------+
+                                               - no data   ? not checked
+                     A wider window or --output also shows: Ports, Bytes From, Bytes To, Net Range
+```
 
 Sample pcaps from [malware-traffic-analysis.net](https://www.malware-traffic-analysis.net/2023/) are available within the `samples/` directory of this repository.
 
