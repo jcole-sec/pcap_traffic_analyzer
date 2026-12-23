@@ -406,7 +406,7 @@ class AnalyzerTest(unittest.TestCase):
     def test_shows_the_server_names_of_tls_connections(self):
         hello = client_hello('www.Example.com')
         for ip in ('8.8.8.8', '2001:4860:4860::8888'):
-            for sizes in ((), (2,), (4,), (5,), (6,), (100,), (len(hello) - 1,), (50, 60, 70)):
+            for sizes in ((), (1,), (1, 1, 1, 1, 1, 1), (2,), (4,), (5,), (6,), (100,), (len(hello) - 1,), (50, 60, 70)):
                 with self.subTest(ip=ip, sizes=sizes):
                     self.assertEqual(self.hostnames(*tls_packets(hello, ip, sizes)), {ip: ['www.example.com']})
 

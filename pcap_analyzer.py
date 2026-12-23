@@ -348,7 +348,9 @@ class Traffic:
                 return      # an acknowledgement, or a packet that was sent again
             del self.hellos[connection]
             data = start + data
-        elif data[:2] != b'\x16\x03' or data[5:6] not in (b'', b'\x01') or not public_address(ip.dst):
+        # The packet may end anywhere, even after the first byte
+        if (not data or data[:2] != b'\x16\x03'[:len(data)] or data[5:6] not in (b'', b'\x01')
+                or not public_address(ip.dst)):
             return          # not the start of a TLS connection to a public IP
         message, unfinished = first_message(data)
         try:
