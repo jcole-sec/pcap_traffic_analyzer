@@ -174,7 +174,7 @@ sudo unshare -n python3 -m unittest discover tests -k RealCapture
 
 ### Releases
 
-Releases are made by the `Release` workflow, which is started by hand in the Actions tab. It raises the version number (patch, minor or major), runs all tests on that version, and only then commits the version, tags it and publishes the release. With `dry_run` it does everything except publishing.
+Releases are made by the `Release` workflow, which is started by hand in the Actions tab. It raises the version number (patch, minor or major), runs all tests on that version, and only then commits the version, tags it and publishes the release. With `dry_run` it does everything except publishing. If a run pushed the tag but could not create the release, run it again with `none` to finish that release.
 
 ## Demonstration
 
