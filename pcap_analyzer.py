@@ -71,7 +71,14 @@ COLUMNS = (     # heading (short ones on two lines save room), field, style, ali
 EXTRA_COLUMNS = 9
 NO_WRAP = ('ip', 'hostnames', 'country', 'mal_score')
 
-console = Console()
+
+def make_console(**options):
+    """ Returns a console that shows text as it is. Rich would otherwise show parts of some IPv6 addresses,
+        such as :1234: or :abc:, as emoji. """
+    return Console(emoji=False, **options)
+
+
+console = make_console()
 pause = time.sleep
 
 

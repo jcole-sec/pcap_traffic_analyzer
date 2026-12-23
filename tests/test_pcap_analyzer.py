@@ -17,7 +17,6 @@ import unittest
 from unittest import mock
 
 import requests
-from rich.console import Console
 from scapy.error import Scapy_Exception
 from scapy.layers.dns import DNS, DNSQR, DNSRR
 from scapy.layers.inet import ICMP, IP, TCP, UDP
@@ -114,7 +113,7 @@ class AnalyzerTest(unittest.TestCase):
         self.threatfox = response({'query_status': 'no_result', 'data': 'Your search did not yield any results'})
         self.delay = 0  # seconds each lookup takes
         self.output = io.StringIO()
-        console = Console(file=self.output, width=300)
+        console = pcap_analyzer.make_console(file=self.output, width=300)
         environment = {name: value for name, value in os.environ.items() if name != 'THREATFOX_API_KEY'}
         for patch in (mock.patch.object(pcap_analyzer, 'console', console),
                       mock.patch.dict(os.environ, environment, clear=True)):
@@ -302,6 +301,20 @@ class AnalyzerTest(unittest.TestCase):
         return [LINK / ARP()] + [
             LINK / (IPv6(src=src, dst=dst) if ':' in dst else IP(src=src, dst=dst)) / TCP() for src, dst in pairs]
 
+    def test_ipv6_addresses_are_not_shown_as_emoji(self):
+        # Rich knows :1234:, :abc:, :100: and :bee: as emoji names
+        ips = ['2620:fe:abc:1234::100', '2620:fe:bee:100:abcd:a:b:cd']
+        self.write_pcap('a.pcap', *ips, more=[dns_answer('odd:100:name.example', ips[0])])
+        code, output = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.row(output, ips[0])['Hostname'], 'odd:100:name.example')
+        self.assertEqual(self.row(output, ips[1])['IP'], ips[1])
+        self.assertTrue(output.isascii() or not any(ord(character) > 0xffff for character in output))
+        self.output.seek(0)
+        self.output.truncate()
+        code, output = self.capture(FakeSniffer(self.packets(('fd00::5', ips[0]))), '--no-lookup')
+        self.assertEqual(self.row(output, ips[0])['IP'], ips[0])
+
     def test_long_hostname_leaves_room_for_the_other_columns(self):
         long_name = '.'.join(['a' * 60] * 4)
         ip = '2606:4700:4700:1235:5678:9abd:def0:1111'
@@ -311,7 +324,7 @@ class AnalyzerTest(unittest.TestCase):
                 for row in pcap_analyzer.read_pcap(pcap).rows()]
         shown_columns = []
         for width in (64, 80, 100, 140, 200, 500):
-            with self.subTest(width=width), mock.patch.object(pcap_analyzer, 'console', Console(file=io.StringIO(), width=width)):
+            with self.subTest(width=width), mock.patch.object(pcap_analyzer, 'console', pcap_analyzer.make_console(file=io.StringIO(), width=width)):
                 pcap_analyzer.console.print(pcap_analyzer.build_table('test', rows))
                 output = pcap_analyzer.console.file.getvalue()
                 self.assertLessEqual(max(len(line) for line in output.splitlines()), width)
@@ -418,7 +431,7 @@ class AnalyzerTest(unittest.TestCase):
             with self.subTest(width=width):
                 self.output.seek(0)
                 self.output.truncate()
-                with mock.patch.object(pcap_analyzer, 'console', Console(file=self.output, width=width)):
+                with mock.patch.object(pcap_analyzer, 'console', pcap_analyzer.make_console(file=self.output, width=width)):
                     output = self.run_main()[1]
                 self.assertEqual(list(self.row(output, '8.8.8.8')), columns)
                 self.assertEqual(self.row(output, '8.8.8.8').get('Hostname', 'a-long-host-name.')[:17], 'a-long-host-name.')
