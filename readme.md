@@ -56,7 +56,7 @@ Data returned includes:
 
 A narrow terminal window shows fewer columns, so that those it shows are never cut off. The network range and the byte counts are left out first, then the ports and packet counts, and the lookup results last. The line below the table names the hidden columns. A very long host name is shortened with `…`. Files saved with `--output` always have everything.
 
-If a service is busy or the connection drops, the lookup is tried up to two more times. A service that keeps failing gets one try per IP until it answers again.
+Up to four lookups run at the same time. If a service is busy or the connection drops, the lookup is tried up to two more times. A service that keeps failing gets one try per IP until it answers again.
 
 In the table, `-` means the service has no data for the IP. `?` means the IP was not checked, because the lookup failed or no ThreatFox key is set, so it is **not** a sign that the IP is clean.
 
