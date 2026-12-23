@@ -100,8 +100,8 @@ $env:THREATFOX_API_KEY = "<your key>"      # PowerShell
 ```
 usage: pcap_analyzer.py [-h] [-d DIRECTORY | -i INTERFACE | --list-interfaces]
                         [--duration SECONDS] [--count PACKETS]
-                        [--filter EXPRESSION] [--no-lookup] [-o FILE]
-                        [--version]
+                        [--filter EXPRESSION] [--no-lookup] [--cache FILE]
+                        [-o FILE] [--version]
 
 pcap_analyzer.py is a script that will:
     * recurse through a provided directory to identify pcaps,
@@ -123,6 +123,8 @@ options:
   --filter EXPRESSION   With --interface: only capture the packets that match this filter,
                         in tcpdump syntax, such as "tcp port 443" or "not port 22".
   --no-lookup           Send nothing to RIPE or ThreatFox. Shows what the traffic itself tells.
+  --cache FILE          Remember lookup results in this .json file and use them in later runs,
+                        those from ThreatFox for a day and those from RIPE for a week.
   -o FILE, --output FILE
                         Also save the results to a .csv or .json file.
                         An existing file is replaced.
@@ -147,6 +149,16 @@ sudo python3 pcap_analyzer.py -i eth0 --filter "tcp port 443"
 - Every public IP the computer talks to during the capture is sent to RIPE and, if a key is set, to ThreatFox, unless you add `--no-lookup`. Only capture on networks you are allowed to monitor.
 - `--filter` captures only the packets that match, in [tcpdump syntax](https://www.tcpdump.org/manpages/pcap-filter.7.html): `"tcp port 443"`, `"not port 22"`, `"host 192.0.2.7"`. A filter with a mistake is reported before the capture starts. Filters need libpcap, which Linux and macOS usually have and which comes with Npcap on Windows.
 - The packets themselves are not saved.
+
+### Remembering lookups
+
+With `--cache FILE`, lookup results are kept in a file and used again in later runs, so the services are not asked twice about the same IP:
+
+```
+python3 pcap_analyzer.py -d samples/ --cache lookups.json
+```
+
+Results from ThreatFox are used for a day and those from RIPE for a week. Saved results from ThreatFox are also used if no key is set. Failed lookups are not kept. The file contains the IPs that were looked up, but no key. If the file exists and is something else, it is not touched and the exit code is 2.
 
 ### Saving results
 

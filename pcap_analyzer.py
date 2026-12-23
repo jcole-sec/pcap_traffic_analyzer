@@ -12,6 +12,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -49,6 +50,7 @@ LOOKUPS_AT_ONCE = 4 # several times faster than one at a time, without straining
 RETRIES = 2         # more tries when a service is busy or the connection drops, after 1 and 2 seconds
 BUSY_STATUSES = (429, 500, 502, 503, 504)
 MAX_RETRY_DELAY = 30    # seconds; if a service asks for more, the lookup fails instead
+MAX_SAVED_AGE = {'ripe': 7 * 86400, 'threatfox': 86400}     # seconds that saved results are used for
 NO_RESULT = '-'     # the service has no data
 NOT_CHECKED = '?'   # the lookup failed or was skipped, so nothing is known
 FORMULA_STARTS = tuple('=+-@\uff1d\uff0b\uff0d\uff20')     # including the full-width forms of these four signs
@@ -114,6 +116,10 @@ class LookupFailed(Exception):
     """A lookup service could not be used."""
 
 
+class NotACache(Exception):
+    """A file exists but does not contain saved lookup results."""
+
+
 def positive(number_type):
     def parse(text):
         value = number_type(text)
@@ -167,6 +173,11 @@ def parse_arguments(argv=None):
         help='Send nothing to RIPE or ThreatFox. Shows what the traffic itself tells.',
     )
     parser.add_argument(
+        '--cache', metavar='FILE',
+        help='Remember lookup results in this .json file and use them in later runs,\n'
+             'those from ThreatFox for a day and those from RIPE for a week.',
+    )
+    parser.add_argument(
         '-o', '--output', metavar='FILE',
         help='Also save the results to a .csv or .json file.\nAn existing file is replaced.',
     )
@@ -179,13 +190,30 @@ def parse_arguments(argv=None):
             args.directory = os.getcwd()
         if not os.path.isdir(args.directory):
             parser.error(f'not a directory: {args.directory}')
+    if args.cache is not None:
+        if args.no_lookup:
+            parser.error('--cache makes no sense with --no-lookup')
+        if not args.cache.lower().endswith('.json'):    # above all, it must not look like a pcap
+            parser.error('the file for --cache must end in .json')
+        if os.path.isdir(args.cache) or not os.path.isdir(os.path.dirname(args.cache) or '.'):
+            parser.error(f'cannot write to {args.cache}')
     if args.output is not None:
         # Checked now, so a long run doesn't end without its results
         if not args.output.lower().endswith(('.csv', '.json')):
             parser.error('the output file must end in .csv or .json')
         if os.path.isdir(args.output) or not os.path.isdir(os.path.dirname(args.output) or '.'):
             parser.error(f'cannot create the output file: {args.output}')
+        if args.cache is not None and same_file(args.cache, args.output):
+            parser.error('--cache and --output must be different files')
     return args
+
+
+def same_file(one, other):
+    """ Whether two paths lead to the same file, which may not exist yet. For new files, names that only
+        differ in upper and lower case count as the same, as they are on Windows and usually on macOS. """
+    if os.path.exists(one) and os.path.exists(other):
+        return os.path.samefile(one, other)
+    return os.path.realpath(one).casefold() == os.path.realpath(other).casefold()
 
 
 def get_pcaps(srcdir):
@@ -505,12 +533,74 @@ def threatfox_lookup(ip, key, retries=RETRIES):
     )
 
 
+class SavedLookups:
+    """Lookup results from earlier runs, which are kept in a file."""
+
+    FORMAT = 'pcap_analyzer.py lookups 1'
+
+    def __init__(self, path):
+        """ Reads the file, if it exists. Raises an OSError or NotACache if it cannot be used. """
+        self.path = os.path.realpath(path)
+        self.results = {service: {} for service in MAX_SAVED_AGE}   # service: IP: when, and the result
+        self.changed = False
+        self.load()
+
+    def load(self):
+        """ Adds the results in the file, except for old ones """
+        try:
+            with open(self.path, encoding='utf-8') as file:
+                saved = json.load(file)
+        except FileNotFoundError:
+            return
+        except (ValueError, RecursionError) as error:
+            raise NotACache('the file has other content') from error
+        # Another file, perhaps with results, must not be replaced
+        if not isinstance(saved, dict) or saved.get('format') != self.FORMAT:
+            raise NotACache('the file has other content')
+        now = time.time()
+        for service, max_age in MAX_SAVED_AGE.items():
+            entries = saved.get(service)
+            for ip, entry in entries.items() if isinstance(entries, dict) else ():
+                match entry:
+                    case [int() | float() as when, [str() as first, str(), str()] as result]:
+                        # The score from ThreatFox is used as a number
+                        usable = service != 'threatfox' or first == NO_RESULT or re.fullmatch('[0-9]{1,3}', first)
+                        known_since = self.results[service].get(ip, (0, None))[0]
+                        if usable and now - max_age < when <= now and when > known_since:
+                            self.results[service][ip] = when, tuple(result)
+
+    def get(self, service, ip):
+        """ Returns a saved result, or None """
+        return self.results[service].get(ip, (None, None))[1]
+
+    def add(self, service, ip, result):
+        self.results[service][ip] = int(time.time()), result
+        self.changed = True
+
+    def save(self):
+        """ Replaces the file in one step, so that it is never left half written """
+        if not self.changed:
+            return
+        self.load()     # another run may have added results in the meantime
+        with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=os.path.dirname(self.path), delete=False) as file:
+            try:
+                json.dump({'format': self.FORMAT, **self.results}, file)
+                file.close()
+                os.replace(file.name, self.path)
+            except BaseException:
+                file.close()
+                os.unlink(file.name)
+                raise
+        self.changed = False
+
+
 class Enricher:
     """Looks up IPs in the background, several at a time. Asks about each IP once and reports each problem once."""
 
-    def __init__(self, threatfox_key, ripe=True):
+    def __init__(self, threatfox_key, ripe=True, saved=None):
         self.threatfox_key = threatfox_key
         self.ripe = ripe
+        self.saved = saved
         self.results = {}
         self.reported = set()
         self.failing = set()
@@ -526,12 +616,20 @@ class Enricher:
         if not known:
             console.print(f'[yellow]\\[!] {escape(problem)}. Affected IPs show "{NOT_CHECKED}".[/yellow]')
 
-    def attempt(self, lookup, *args):
+    def saved_result(self, service, ip):
+        """ Returns a result from an earlier run, or None """
+        with self.changed:
+            return self.saved.get(service, ip) if self.saved else None
+
+    def attempt(self, service, lookup, ip, *args):
         # A service that is failing gets one try per IP until it answers again. Otherwise every IP
         # would wait for the retries when there is no connection.
         try:
-            result = lookup(*args, retries=0 if lookup in self.failing else RETRIES)
+            result = lookup(ip, *args, retries=0 if lookup in self.failing else RETRIES)
             self.failing.discard(lookup)
+            if self.saved:
+                with self.changed:
+                    self.saved.add(service, ip, result)
             return result
         except LookupFailed as error:
             self.failing.add(lookup)
@@ -540,11 +638,14 @@ class Enricher:
 
     def lookup(self, ip):
         """ Returns what the services know about an IP """
-        threat = (NOT_CHECKED,) * 3
-        if self.threatfox_key:
-            threat = self.attempt(threatfox_lookup, ip, self.threatfox_key)
-        network = self.attempt(ripe_lookup, ip) if self.ripe else (NOT_CHECKED,) * 3
-        return (*network, *threat)
+        # Saved results from ThreatFox can be used without a key too
+        threat, network = self.saved_result('threatfox', ip), self.saved_result('ripe', ip)
+        if not threat and self.threatfox_key:
+            threat = self.attempt('threatfox', threatfox_lookup, ip, self.threatfox_key)
+        if not network and self.ripe:
+            network = self.attempt('ripe', ripe_lookup, ip)
+        unknown = (NOT_CHECKED,) * 3
+        return *(network or unknown), *(threat or unknown)
 
     def start(self, ip):
         """ Starts looking up an IP in the background, unless that was done before """
@@ -603,7 +704,8 @@ class Enricher:
 
     def unused_fields(self):
         """ Returns the fields that no lookup fills in, so the table can leave them out """
-        return (() if self.ripe else LOOKUP_FIELDS[:3]) + (() if self.threatfox_key else LOOKUP_FIELDS[3:])
+        threatfox = self.threatfox_key or (self.saved and self.saved.results['threatfox'])
+        return (() if self.ripe else LOOKUP_FIELDS[:3]) + (() if threatfox else LOOKUP_FIELDS[3:])
 
     def describe(self, row):
         """ Returns the row with the lookup results that are known so far """
@@ -613,6 +715,12 @@ class Enricher:
     def describe_all(self, rows):
         """ Returns the rows with their lookup results, waiting for those """
         self.lookup_all([row['ip'] for row in rows])
+        if self.saved:
+            try:
+                with self.changed:
+                    self.saved.save()
+            except (OSError, NotACache) as error:
+                console.print(f'[yellow]\\[!] Could not save the lookup results: {escape(str(error))}[/yellow]')
         return [self.describe(row) for row in rows]
 
 
@@ -751,8 +859,8 @@ def make_enricher(args):
         return Enricher(None, ripe=False)
     key = os.environ.get(THREATFOX_KEY_VARIABLE, '').strip()
     if not key:
-        console.print(f'[yellow]\\[!] {THREATFOX_KEY_VARIABLE} is not set, so the IPs are not checked for malware.[/yellow]')
-    return Enricher(key)
+        console.print(f'[yellow]\\[!] {THREATFOX_KEY_VARIABLE} is not set, so ThreatFox is not asked about the IPs.[/yellow]')
+    return Enricher(key, saved=args.saved)
 
 
 def get_interfaces():
@@ -864,10 +972,21 @@ def capture_live(args):
 
 
 def main(argv=None):
-    """ Returns 0, or 1 if a pcap could not be read or the results could not be saved """
+    """ Returns 0, 1 if a pcap could not be read or the results could not be saved, and 2 for a bad --cache file """
     args = parse_arguments(argv)
     if args.list_interfaces:
         return show_interfaces()
+    args.saved = None
+    if args.cache is not None:
+        try:
+            args.saved = SavedLookups(args.cache)
+        except NotACache:
+            console.print(f'[red]\\[!] {escape(args.cache)} exists, but has no saved lookup results. '
+                          'Choose another file for --cache.[/red]')
+            return 2
+        except OSError as error:
+            console.print(f'[red]\\[!] Could not read {escape(args.cache)}: {escape(str(error))}[/red]')
+            return 2
     if args.interface is not None:
         return capture_live(args)
     pcaps = get_pcaps(args.directory)
