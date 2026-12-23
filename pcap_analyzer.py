@@ -117,6 +117,10 @@ def parse_arguments(argv=None):
         help='With --interface: stop after this many packets.',
     )
     parser.add_argument(
+        '--no-lookup', action='store_true',
+        help='Send nothing to RIPE or ThreatFox. Shows what the traffic itself tells.',
+    )
+    parser.add_argument(
         '-o', '--output', metavar='FILE',
         help='Also save the results to a .csv or .json file.\nAn existing file is replaced.',
     )
@@ -332,8 +336,9 @@ def threatfox_lookup(ip, key):
 class Enricher:
     """Looks up IPs, asking about each one only once and reporting each problem only once."""
 
-    def __init__(self, threatfox_key):
+    def __init__(self, threatfox_key, ripe=True):
         self.threatfox_key = threatfox_key
+        self.ripe = ripe
         self.results = {}
         self.reported = set()
 
@@ -351,8 +356,13 @@ class Enricher:
             threat = (NOT_CHECKED,) * 3
             if self.threatfox_key:
                 threat = self.attempt(threatfox_lookup, ip, self.threatfox_key)
-            self.results[ip] = (*self.attempt(ripe_lookup, ip), *threat)
+            network = self.attempt(ripe_lookup, ip) if self.ripe else (NOT_CHECKED,) * 3
+            self.results[ip] = (*network, *threat)
         return self.results[ip]
+
+    def unused_fields(self):
+        """ Returns the fields that no lookup fills in, so the table can leave them out """
+        return (() if self.ripe else LOOKUP_FIELDS[:3]) + (() if self.threatfox_key else LOOKUP_FIELDS[3:])
 
     def describe(self, row, wait=True):
         """ Returns the row with the lookup results added. Without waiting, only those already known. """
@@ -383,8 +393,8 @@ def display(value, shown=1, width=None):
     return escape(''.join(character if character.isprintable() else ' ' for character in str(value)))
 
 
-def build_table(source, rows):
-    """ Returns the table, with as many columns as the terminal has room for """
+def build_table(source, rows, unused=()):
+    """ Returns the table, without the unused fields and with as many columns as the terminal has room for """
     def cell(row, key, width=None):
         if key.startswith('bytes_'):
             return readable_size(row[key])
@@ -409,13 +419,14 @@ def build_table(source, rows):
         return console.width - 1 - sum(3 + width for width in widths)
 
     # When the terminal is too narrow, the least important columns are left out, until the rest fits
-    columns = list(COLUMNS)
-    for importance in sorted({column[4] for column in COLUMNS} - {0}, reverse=True):
+    used = [column for column in COLUMNS if column[1] not in unused]
+    columns = list(used)
+    for importance in sorted({column[4] for column in used} - {0}, reverse=True):
         squeezed = importance < EXTRA_COLUMNS   # the extras are only shown if nothing has to be squeezed for them
         if room(width(column, squeezed, GOOD_HOSTNAME_WIDTH) for column in columns) >= 0:
             break
         columns = [column for column in columns if column[4] != importance]
-    hidden = [column[0].replace('\n', ' ') for column in COLUMNS if column not in columns]
+    hidden = [column[0].replace('\n', ' ') for column in used if column not in columns]
     caption = f'{NO_RESULT} no data   {NOT_CHECKED} not checked'
     if hidden:
         caption += f'\nA wider window or --output also shows: {", ".join(hidden)}'
@@ -488,7 +499,10 @@ def finish(output, results, code):
     return code
 
 
-def make_enricher():
+def make_enricher(args):
+    if args.no_lookup:
+        console.print('\\[*] Lookups are off, so nothing is sent to RIPE or ThreatFox.')
+        return Enricher(None, ripe=False)
     key = os.environ.get(THREATFOX_KEY_VARIABLE, '').strip()
     if not key:
         console.print(f'[yellow]\\[!] {THREATFOX_KEY_VARIABLE} is not set, so the IPs are not checked for malware.[/yellow]')
@@ -534,7 +548,7 @@ def capture_live(args):
         console.print(f'[red]\\[!] Unknown network interface: {escape(args.interface)}. '
                       'Use --list-interfaces to see the names.[/red]')
         return 2
-    enricher = make_enricher()
+    enricher = make_enricher(args)
     source = f'live capture on {args.interface}'
     console.print(f'\\[*] Capturing on {escape(args.interface)}. Press Ctrl+C to stop.\n')
     stopping = threading.Lock()
@@ -557,7 +571,8 @@ def capture_live(args):
         with Live(console=console, auto_refresh=False, transient=True) as live:
             while sniffer.thread.is_alive() and (end is None or time.monotonic() < end):
                 shown = traffic.rows(LIVE_ROWS)
-                live.update(build_table(source, [enricher.describe(row, wait=False) for row in shown]), refresh=True)
+                live.update(build_table(source, [enricher.describe(row, wait=False) for row in shown],
+                                        enricher.unused_fields()), refresh=True)
                 waiting = [row['ip'] for row in shown if row['ip'] not in enricher.results]
                 if waiting:
                     enricher.lookup(waiting[0])
@@ -580,7 +595,7 @@ def capture_live(args):
         return code
     final = [enricher.describe(row) for row in track(traffic.rows(), console=console)]
     console.print()
-    console.print(build_table(source, final))
+    console.print(build_table(source, final, enricher.unused_fields()))
     return finish(args.output, [export_row(source, row) for row in final], code)
 
 
@@ -599,7 +614,7 @@ def main(argv=None):
     for pcap in pcaps:
         console.print(f'    {escape(pcap)}')
 
-    enricher = make_enricher()
+    enricher = make_enricher(args)
     results = []
     unreadable = 0
     for pcap in pcaps:
@@ -612,7 +627,7 @@ def main(argv=None):
             continue
         rows = [enricher.describe(row) for row in track(traffic.rows(), console=console)]
         console.print()
-        console.print(build_table(f'pcap: {pcap}', rows))
+        console.print(build_table(f'pcap: {pcap}', rows, enricher.unused_fields()))
         results.extend(export_row(pcap, row) for row in rows)
     return finish(args.output, results, 1 if unreadable else 0)
 

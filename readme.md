@@ -58,7 +58,7 @@ A narrow terminal window shows fewer columns, so that those it shows are never c
 
 In the table, `-` means the service has no data for the IP. `?` means the IP was not checked, because the lookup failed or no ThreatFox key is set, so it is **not** a sign that the IP is clean.
 
-The public IPs found are sent to RIPE and, if a key is set, to ThreatFox. Nothing else from the pcaps leaves your computer.
+The public IPs found are sent to RIPE and, if a key is set, to ThreatFox. Nothing else from the pcaps leaves your computer. With `--no-lookup`, nothing is sent at all: the table then shows the host names, ports and counts, which come from the traffic itself. This also works without an internet connection.
 
 ### API references
 - [RIPE Whois API](https://stat.ripe.net/docs/02.data-api/whois.html)
@@ -90,7 +90,8 @@ $env:THREATFOX_API_KEY = "<your key>"      # PowerShell
 
 ```
 usage: pcap_analyzer.py [-h] [-d DIRECTORY | -i INTERFACE | --list-interfaces]
-                        [--duration SECONDS] [--count PACKETS] [-o FILE]
+                        [--duration SECONDS] [--count PACKETS] [--no-lookup]
+                        [-o FILE]
 
 pcap_analyzer.py is a script that will:
     * recurse through a provided directory to identify pcaps,
@@ -109,6 +110,7 @@ options:
   --list-interfaces     Show the network interfaces that can be captured from.
   --duration SECONDS    With --interface: stop after this many seconds.
   --count PACKETS       With --interface: stop after this many packets.
+  --no-lookup           Send nothing to RIPE or ThreatFox. Shows what the traffic itself tells.
   -o FILE, --output FILE
                         Also save the results to a .csv or .json file.
                         An existing file is replaced.
@@ -128,7 +130,7 @@ sudo -E python3 pcap_analyzer.py -i eth0 --duration 60 -o results.json
 ```
 
 - Needs root on Linux and macOS (`sudo -E` keeps `THREATFOX_API_KEY`). On Windows, install [Npcap](https://npcap.com/) and use an administrator terminal.
-- Every public IP the computer talks to during the capture is sent to RIPE and, if a key is set, to ThreatFox. Only capture on networks you are allowed to monitor.
+- Every public IP the computer talks to during the capture is sent to RIPE and, if a key is set, to ThreatFox, unless you add `--no-lookup`. Only capture on networks you are allowed to monitor.
 - The packets themselves are not saved.
 
 ### Saving results
