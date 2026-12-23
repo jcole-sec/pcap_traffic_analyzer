@@ -123,7 +123,7 @@ options:
   --filter EXPRESSION   With --interface: only capture the packets that match this filter,
                         in tcpdump syntax, such as "tcp port 443" or "not port 22".
   --top N               Only look up, show and save the N public IPs with the most packets
-                        of each pcap or capture.
+                        of each pcap or capture. A live capture looks them up when it ends.
   --no-lookup           Send nothing to RIPE or ThreatFox. Shows what the traffic itself tells.
   --cache FILE          Remember lookup results in this .json file and use them in later runs,
                         those from ThreatFox for a day and those from RIPE for a week.
@@ -147,6 +147,7 @@ sudo -E python3 pcap_analyzer.py -i eth0 --duration 60 -o results.json
 sudo python3 pcap_analyzer.py -i eth0 --filter "tcp port 443"
 ```
 
+- With `--top`, the IPs are looked up when the capture ends, because others can become the busiest ones until then.
 - Needs root on Linux and macOS (`sudo -E` keeps `THREATFOX_API_KEY`). On Windows, install [Npcap](https://npcap.com/) and use an administrator terminal.
 - Every public IP the computer talks to during the capture is sent to RIPE and, if a key is set, to ThreatFox, unless you add `--no-lookup`. Only capture on networks you are allowed to monitor.
 - `--filter` captures only the packets that match, in [tcpdump syntax](https://www.tcpdump.org/manpages/pcap-filter.7.html): `"tcp port 443"`, `"not port 22"`, `"host 192.0.2.7"`. A filter with a mistake is reported before the capture starts. Filters need libpcap, which Linux and macOS usually have and which comes with Npcap on Windows.

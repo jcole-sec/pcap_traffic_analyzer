@@ -171,7 +171,7 @@ def parse_arguments(argv=None):
     parser.add_argument(
         '--top', metavar='N', type=positive(int),
         help='Only look up, show and save the N public IPs with the most packets\n'
-             'of each pcap or capture.',
+             'of each pcap or capture. A live capture looks them up when it ends.',
     )
     parser.add_argument(
         '--no-lookup', action='store_true',
@@ -959,7 +959,8 @@ def capture_live(args):
             while sniffer.thread.is_alive() and (end is None or time.monotonic() < end):
                 shown = traffic.rows(min(LIVE_ROWS, args.top or LIVE_ROWS))
                 # The lookups run in the background, so they hold up neither the table nor the end of the capture
-                for row in shown:
+                # and with --top they wait for the end, because other IPs can still become the busiest ones
+                for row in shown if args.top is None else ():
                     enricher.start(row['ip'])
                 live.update(build_table(source, [enricher.describe(row) for row in shown],
                                         enricher.unused_fields()), refresh=True)

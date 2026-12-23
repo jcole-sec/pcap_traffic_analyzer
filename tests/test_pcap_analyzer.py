@@ -577,8 +577,12 @@ class AnalyzerTest(unittest.TestCase):
 
         self.output.truncate(0)
         self.request.reset_mock()
-        packets = self.packets(('8.8.8.8', '192.168.1.5'), ('192.168.1.5', '9.9.9.9'), ('192.168.1.5', '9.9.9.9'))
-        code, output = self.capture(FakeSniffer(packets), '--top', '1')
+
+        def packets():
+            yield from self.packets(('8.8.8.8', '192.168.1.5'))
+            time.sleep(0.8)     # the live table shows this IP before the other one gets busier
+            yield from self.packets(('192.168.1.5', '9.9.9.9'), ('192.168.1.5', '9.9.9.9'))
+        code, output = self.capture(FakeSniffer(packets()), '--top', '1')
         self.assertEqual((code, self.request.call_count), (0, 2))
         self.assertEqual([row[0] for row in self.rows(output)][-1], '9.9.9.9')
 
