@@ -41,11 +41,10 @@ def response(body, status=200):
     return result
 
 
-# The lines of the tables that Rich draws. Windows and Linux terminals get different ones.
-HEAVY, LIGHT = '\u2503', '\u2502'                  # the upright lines of the headings and of the rows
-TOP_LEFT = ('\u250f', '\u250c')                    # where a table starts
-HEADING_END = ('\u2521', '\u251c')                 # where the line below the headings starts
-TABLE_STARTS = (*TOP_LEFT, *HEADING_END, HEAVY, LIGHT, '\u2514')   # how any line of a table starts
+# How the lines of a table start
+EDGE = '+-'            # above the headings and below the last row
+HEADING_END = '+='     # below the headings
+UPRIGHT = '|'          # headings and rows
 
 LOADED = datetime.datetime.now(datetime.timezone.utc)
 LINK = Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02')  # without it, Scapy asks the network for addresses
@@ -171,19 +170,19 @@ class AnalyzerTest(unittest.TestCase):
         return dict(zip(rows[0], next(row for row in rows if row[0] == ip)))
 
     def rows(self, output):
-        """The cells of every table row, starting with the headings. The lines differ between terminals."""
+        """The cells of every table row, starting with the headings."""
         rows, headings, in_headings = [], None, False
         for line in output.splitlines():
-            cells = [cell.strip() for cell in line.replace(HEAVY, LIGHT).strip(LIGHT).split(LIGHT)]
-            if line.startswith(TOP_LEFT):
+            cells = [cell.strip() for cell in line.strip(UPRIGHT).split(UPRIGHT)]
+            if line.startswith(EDGE):
                 in_headings, headings = True, None
             elif line.startswith(HEADING_END):
                 in_headings = False
                 rows.append(headings)
-            elif line.startswith((HEAVY, LIGHT)) and in_headings:
+            elif line.startswith(UPRIGHT) and in_headings:
                 # Headings can take two lines
                 headings = [' '.join(filter(None, parts)) for parts in zip(headings or [''] * len(cells), cells)]
-            elif line.startswith(LIGHT):
+            elif line.startswith(UPRIGHT):
                 rows.append(cells)
         return rows
 
@@ -449,7 +448,9 @@ class AnalyzerTest(unittest.TestCase):
                     output = self.run_main()[1]
                 self.assertEqual(list(self.row(output, '8.8.8.8')), columns)
                 self.assertEqual(self.row(output, '8.8.8.8').get('Hostname', 'a-long-host-name.')[:17], 'a-long-host-name.')
-                self.assertLessEqual(max(len(line) for line in output.splitlines() if line[:1] in TABLE_STARTS), width)
+                lines = [line for line in output.splitlines() if line.startswith((EDGE, HEADING_END, UPRIGHT))]
+                self.assertLessEqual(max(map(len, lines)), width)
+                self.assertTrue(''.join(lines).isascii(), lines)
                 self.assertEqual('A wider window or --output also shows' in ' '.join(output.split()), hidden is not None)
                 self.assertIn(hidden or 'not checked', ' '.join(output.split()))
 
