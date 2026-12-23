@@ -2,7 +2,7 @@
 
 ## What?
 
-pcap_analyzer.py is a script that will recurse through a provided directory to identify pcaps, extract unique public IPs, and provide security intelligence via a user-friendly graph output.
+pcap_analyzer.py is a script that will recurse through a provided directory to identify pcaps, or capture live traffic from a network interface, extract unique public IPs, and provide security intelligence via a user-friendly graph output.
 
 ## Why?
 
@@ -23,6 +23,7 @@ Anticipated users include:
 ```mermaid
 flowchart LR
     A[Directory] -->|search recursively| B[Capture files]
+    I[Network interface] -->|live capture| C
     B -->|Scapy| C[Source and<br>destination IPs<br>with packet counts]
     C -->|remove duplicates,<br>private and reserved| D[Public IPs]
     D --> E[RIPE:<br>network and country]
@@ -60,7 +61,7 @@ The public IPs found are sent to RIPE and, if a key is set, to ThreatFox. Nothin
 
 ## Future Improvements
 
-- [ ] Include support for live data capture via Scapy (real-time monitoring). 
+- [x] Include support for live data capture via Scapy (real-time monitoring). 
 - [ ] Additional IP data enrichments (e.g., Greynoise, which needs a key)
 - [x] Add counters and directionality (source or destination)
 
@@ -83,10 +84,12 @@ $env:THREATFOX_API_KEY = "<your key>"      # PowerShell
 
 
 ```
-usage: pcap_analyzer.py [-h] [-d DIRECTORY] [-o FILE]
+usage: pcap_analyzer.py [-h] [-d DIRECTORY | -i INTERFACE | --list-interfaces]
+                        [--duration SECONDS] [--count PACKETS] [-o FILE]
 
 pcap_analyzer.py is a script that will:
     * recurse through a provided directory to identify pcaps,
+      or capture live traffic from a network interface,
     * extract unique public IPs,
     * and provide security intelligence via a user-friendly graph output.
 
@@ -95,6 +98,12 @@ options:
   -d DIRECTORY, --directory DIRECTORY
                         The directory path to scan for pcap files.
                         Default value: [current directory]
+  -i INTERFACE, --interface INTERFACE
+                        Capture live traffic from this network interface instead,
+                        until Ctrl+C is pressed. Needs administrator or root rights.
+  --list-interfaces     Show the network interfaces that can be captured from.
+  --duration SECONDS    With --interface: stop after about this many seconds.
+  --count PACKETS       With --interface: stop after this many packets.
   -o FILE, --output FILE
                         Also save the results to a .csv or .json file.
                         An existing file is replaced.
@@ -103,7 +112,23 @@ Set THREATFOX_API_KEY to check the IPs against ThreatFox.
 A free key is available from https://auth.abuse.ch/
 ```
 
-Save the results of all pcaps to one file:
+### Live capture
+
+Watch the public IPs in live traffic. The table updates while it runs and shows the 20 busiest IPs. Press Ctrl+C to stop and get the full table.
+
+```
+python3 pcap_analyzer.py --list-interfaces
+sudo python3 pcap_analyzer.py -i eth0
+sudo -E python3 pcap_analyzer.py -i eth0 --duration 60 -o results.json
+```
+
+- Needs root on Linux and macOS (`sudo -E` keeps `THREATFOX_API_KEY`). On Windows, install [Npcap](https://npcap.com/) and use an administrator terminal.
+- Every public IP the computer talks to during the capture is sent to RIPE and, if a key is set, to ThreatFox. Only capture on networks you are allowed to monitor.
+- The packets themselves are not saved.
+
+### Saving results
+
+Save the results of all pcaps, or of a live capture, to one file:
 
 ```
 python3 pcap_analyzer.py -d samples/ -o results.csv
@@ -117,6 +142,12 @@ Run the tests, which need no network access or key:
 
 ```
 python3 -m unittest discover tests
+```
+
+One more test captures real packets from a virtual interface. It is skipped unless run as root on Linux:
+
+```
+sudo unshare -n python3 -m unittest discover tests -k RealCapture
 ```
 
 ## Demonstration
