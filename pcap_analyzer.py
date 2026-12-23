@@ -23,7 +23,14 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.live import Live
 from rich.markup import escape
-from rich.progress import track
+from rich.progress import (
+    Progress,
+    ProgressColumn,
+    TaskProgressColumn,
+    TextColumn,
+    TimeRemainingColumn,
+)
+from rich.progress_bar import ProgressBar
 from rich.table import Table
 from scapy.error import Scapy_Exception
 from scapy.layers.dns import DNS
@@ -84,6 +91,20 @@ def make_console(**options):
 
 console = make_console()
 pause = time.sleep
+
+
+class PlainBar(ProgressBar):
+    """ A progress bar drawn with -, as Rich draws it on terminals that have no line characters """
+
+    def __rich_console__(self, console, options):
+        options = options.copy()
+        options.encoding = 'ascii'
+        return super().__rich_console__(console, options)
+
+
+class PlainBarColumn(ProgressColumn):
+    def render(self, task):
+        return PlainBar(total=task.total, completed=task.completed, width=40)
 
 
 class LookupFailed(Exception):
@@ -480,8 +501,10 @@ class Enricher:
             self.start(ip)
         waiting = self.started.intersection(ips) - self.results.keys()
         if waiting:
-            for _ in track(self.finished(waiting), total=len(waiting), console=console):
-                pass
+            with Progress(TextColumn('[progress.description]{task.description}'), PlainBarColumn(), TaskProgressColumn(),
+                          TimeRemainingColumn(elapsed_when_finished=True), console=console) as progress:
+                for _ in progress.track(self.finished(waiting), total=len(waiting)):
+                    pass
 
     def unused_fields(self):
         """ Returns the fields that no lookup fills in, so the table can leave them out """
