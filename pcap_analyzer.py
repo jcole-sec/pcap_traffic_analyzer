@@ -297,8 +297,10 @@ def request_json(service, method, url, retries=RETRIES, **options):
         try:
             response = requests.request(method, url, timeout=TIMEOUT, **options)
         except requests.RequestException as error:
-            # A dropped connection may work the next time. Waiting for a second timeout would take too long.
-            dropped = isinstance(error, requests.ConnectionError) and not isinstance(error, requests.Timeout)
+            # A connection that drops, also in the middle of an answer, may work the next time.
+            # Waiting for a second timeout would take too long.
+            dropped = (isinstance(error, (requests.ConnectionError, requests.exceptions.ChunkedEncodingError))
+                       and not isinstance(error, requests.Timeout))
             if attempt == retries or not dropped:
                 raise LookupFailed(f'{service} lookup failed ({type(error).__name__})') from error
             delay = 2 ** attempt
