@@ -77,9 +77,14 @@ class AnalyzerTest(unittest.TestCase):
         code = pcap_analyzer.main(['-d', self.directory])
         return code, self.output.getvalue()
 
-    def row(self, output, ip):
+    def cells(self, output, ip):
         line = next(line for line in output.splitlines() if f' {ip} ' in line)
         return [cell.strip() for cell in line.strip('│').split('│')]
+
+    def row(self, output, ip):
+        """The cells for an IP, without the packet counts."""
+        ip, _, _, *details = self.cells(output, ip)
+        return [ip, *details]
 
     def test_shows_enriched_ips(self):
         self.write_pcap('a.pcap', '8.8.8.8')
@@ -99,6 +104,21 @@ class AnalyzerTest(unittest.TestCase):
         ips = pcap_analyzer.get_public_ips({
             '::1', '::', 'fe80::1', 'fd00::1', 'ff02::fb', '2001:db8::1', '2620:fe::fe', '9.9.9.9'})
         self.assertEqual(ips, ['9.9.9.9', '2620:fe::fe'])
+
+    def test_counts_packets_in_each_direction(self):
+        link = Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02')
+        packets = [('192.168.1.5', '9.9.9.9')] * 2 + [('8.8.8.8', '192.168.1.5')] * 3 + [
+            ('192.168.1.5', '8.8.8.8'), ('8.8.8.8', '1.1.1.1')]
+        wrpcap(os.path.join(self.directory, 'a.pcap'),
+               [link / ARP()] + [link / IP(src=src, dst=dst) / TCP() for src, dst in packets])
+        self.write_pcap('b.pcap', '2620:fe::fe')
+        output = self.run_main()[1]
+        self.assertEqual(self.cells(output, '8.8.8.8')[1:3], ['4', '1'])
+        self.assertEqual(self.cells(output, '9.9.9.9')[1:3], ['0', '2'])
+        self.assertEqual(self.cells(output, '1.1.1.1')[1:3], ['0', '1'])
+        self.assertEqual(self.cells(output, '2620:fe::fe')[1:3], ['0', '1'])
+        positions = [output.index(f' {ip} ') for ip in ('8.8.8.8', '9.9.9.9', '1.1.1.1')]
+        self.assertEqual(positions, sorted(positions), 'the busiest IP comes first')
 
     def test_every_capture_format_is_found(self):
         os.mkdir(os.path.join(self.directory, 'sub'))

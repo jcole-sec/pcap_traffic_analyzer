@@ -23,7 +23,7 @@ Anticipated users include:
 ```mermaid
 flowchart LR
     A[Directory] -->|search recursively| B[Capture files]
-    B -->|Scapy| C[Source and<br>destination IPs]
+    B -->|Scapy| C[Source and<br>destination IPs<br>with packet counts]
     C -->|remove duplicates,<br>private and reserved| D[Public IPs]
     D --> E[RIPE:<br>network and country]
     D -->|if an API key is set| F[ThreatFox:<br>malware details]
@@ -33,14 +33,15 @@ flowchart LR
 
 Script steps:
 - Use `os.walk()` to retrieve a list of `.pcap`, `.pcapng` and `.cap` files recursively from a directory
-- Use Scapy's `PcapReader` to parse source and destination IPv4 and IPv6 address values and append to list for unique values
+- Use Scapy's `PcapReader` to parse source and destination IPv4 and IPv6 address values and count the packets in each direction
 - Use Python's `ipaddress` module to identify public IP addresses
 - Use RIR data to provide IP enrichment data. The script leverages the RIPE API, which is capable of retrieving other RIR data (ARIN, LACNIC, etc.)
 - Use ThreatFox's API to identify and characterize malicious IPs (needs a free API key)
 - Return enriched IP data to the user via a color-formated graph to aid in visual analysis
 
 Data returned includes:
-- Public IP Address
+- Public IP Address, with the busiest first
+- Number of packets sent from and to that IP
 - Network Range of associated IP (RIPE data)
 - Network name (RIPE data)
 - Country of IP registration (RIPE data)
@@ -60,7 +61,7 @@ The public IPs found are sent to RIPE and, if a key is set, to ThreatFox. Nothin
 
 - [ ] Include support for live data capture via Scapy (real-time monitoring). 
 - [ ] Additional IP data enrichments (e.g., Greynoise, which needs a key)
-- [ ] Add counters and directionality (source or destination)
+- [x] Add counters and directionality (source or destination)
 
 ## Install
 
