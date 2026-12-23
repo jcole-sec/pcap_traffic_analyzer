@@ -149,9 +149,21 @@ class AnalyzerTest(unittest.TestCase):
         return dict(zip(rows[0], next(row for row in rows if row[0] == ip)))
 
     def rows(self, output):
-        """The cells of every table line, starting with the headings. The lines differ between terminals."""
-        lines = [line.replace('┃', '│') for line in output.splitlines()]
-        return [[cell.strip() for cell in line.strip('│').split('│')] for line in lines if line.startswith('│ ')]
+        """The cells of every table row, starting with the headings. The lines differ between terminals."""
+        rows, headings, in_headings = [], None, False
+        for line in output.splitlines():
+            cells = [cell.strip() for cell in line.replace('┃', '│').strip('│').split('│')]
+            if line.startswith(('┏', '┌')):
+                in_headings, headings = True, None
+            elif line.startswith(('┡', '├')):
+                in_headings = False
+                rows.append(headings)
+            elif line.startswith(('┃', '│')) and in_headings:
+                # Headings can take two lines
+                headings = [' '.join(filter(None, parts)) for parts in zip(headings or [''] * len(cells), cells)]
+            elif line.startswith('│'):
+                rows.append(cells)
+        return rows
 
     def counts(self, output, ip):
         row = self.row(output, ip)
@@ -168,7 +180,8 @@ class AnalyzerTest(unittest.TestCase):
         code, output = self.run_main()
         self.assertEqual(code, 0)
         self.assertEqual(self.row(output, '8.8.8.8'), {
-            'IP': '8.8.8.8', 'Hostname': '-', 'Ports': '20/tcp', 'Pkts From': '0', 'Pkts To': '1', 'Net Range': '8.8.8.0/24',
+            'IP': '8.8.8.8', 'Hostname': '-', 'Ports': '20/tcp', 'Pkts From': '0', 'Pkts To': '1', 'Bytes From': '0 B',
+            'Bytes To': '54 B', 'Net Range': '8.8.8.0/24',
             'Net Name': 'GOGL', 'Country': 'US', 'Mal Score': '75', 'Mal Type': 'botnet_cc',
             'Mal Alias': 'BokBot,IceID'})
         self.assertEqual(self.request.call_args_list[0].kwargs['headers'], {'Auth-Key': KEY})
@@ -208,7 +221,12 @@ class AnalyzerTest(unittest.TestCase):
     def test_json_export(self):
         pcap = self.write_pcap('a.pcap', '8.8.8.8', '9.9.9.9')
         self.threatfox = response({'query_status': 'ok', 'data': [ioc('8.8.8.8:443', 75)]})
-        self.assertEqual(self.export('out.JSON'), [
+        results = self.export('out.JSON')
+        for result in results:
+            self.assertRegex(result.pop('first_seen'), r'^20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$')
+            self.assertEqual(result.pop('last_seen')[-1], 'Z')
+            self.assertEqual((result.pop('bytes_from'), result.pop('bytes_to')), (0, 54))
+        self.assertEqual(results, [
             {'source': pcap, 'ip': '8.8.8.8', 'hostnames': [], 'ports': ['20/tcp'], 'packets_from': 0, 'packets_to': 1,
              'ripe_checked': True, 'net_range': '8.8.8.0/24', 'net_name': 'GOGL', 'country': 'US',
              'threatfox_checked': True, 'mal_score': 75, 'mal_type': 'botnet_cc', 'mal_alias': 'BokBot,IceID'},
@@ -326,6 +344,44 @@ class AnalyzerTest(unittest.TestCase):
                          ['443/tcp, 53/udp, 443/udp +2', '44271/tcp', '-'])
         saved = {result['ip']: result['ports'] for result in self.export('out.csv')}
         self.assertEqual(saved['8.8.8.8'], '443/tcp 53/udp 443/udp 22/tcp 8080/tcp')
+
+    def test_bytes_and_times(self):
+        def packet(src, dst, time, payload=b'', wirelen=None):
+            packet = LINK / IP(src=src, dst=dst) / TCP() / payload
+            packet.time, packet.wirelen = time, wirelen
+            return packet
+        self.write_pcap('a.pcap', more=[
+            packet('192.168.1.5', '8.8.8.8', 1700000100.25, b'x' * 946),
+            packet('8.8.8.8', '192.168.1.5', 1700000050.5, wirelen=1500),   # saved out of order and cut short
+            packet('8.8.8.8', '192.168.1.5', 1700000200, wirelen=1000000)])
+        result, = self.export('out.json')
+        self.assertEqual((result['bytes_from'], result['bytes_to']), (1500 + 1000000, 1000))
+        self.assertEqual((result['first_seen'], result['last_seen']),
+                         ('2023-11-14T22:14:10.500Z', '2023-11-14T22:16:40.000Z'))
+        row = self.row(self.output.getvalue(), '8.8.8.8')
+        self.assertEqual((row['Bytes From'], row['Bytes To']), ('1.0 MB', '1.0 kB'))
+        self.assertEqual(self.counts(self.output.getvalue(), '8.8.8.8'), ['2', '1'])
+        for size, text in ((0, '0 B'), (999, '999 B'), (1000, '1.0 kB'), (1500, '1.5 kB'), (148000, '148 kB'),
+                           (3796299, '3.8 MB'), (2.5e9, '2.5 GB'), (3e12, '3.0 TB'), (5e15, '5000 TB')):
+            self.assertEqual(pcap_analyzer.readable_size(size), text)
+
+    def test_narrow_terminals_get_fewer_columns(self):
+        self.write_pcap('a.pcap', '8.8.8.8', more=[dns_answer('a-long-host-name.example', '8.8.8.8')])
+        expected = ['IP', 'Hostname', 'Ports', 'Pkts From', 'Pkts To', 'Net Name', 'Country', 'Mal Score', 'Mal Type',
+                    'Mal Alias']
+        for width, columns, hidden in (
+                (120, expected, 'Bytes From, Bytes To, Net Range'),
+                (140, expected[:5] + ['Bytes From', 'Bytes To'] + expected[5:], 'Net Range'),
+                (170, expected[:5] + ['Bytes From', 'Bytes To', 'Net Range'] + expected[5:], None)):
+            with self.subTest(width=width):
+                self.output.seek(0)
+                self.output.truncate()
+                with mock.patch.object(pcap_analyzer, 'console', Console(file=self.output, width=width)):
+                    output = self.run_main()[1]
+                self.assertEqual(list(self.row(output, '8.8.8.8')), columns)
+                self.assertEqual(self.row(output, '8.8.8.8')['Hostname'][:17], 'a-long-host-name.')
+                self.assertEqual('A wider window or --output also shows' in output, hidden is not None)
+                self.assertIn(hidden or 'not checked', output)
 
     def test_live_capture_shows_hostnames(self):
         sniffer = FakeSniffer([dns_answer('example.com', '8.8.8.8'), *self.packets(('192.168.1.5', '8.8.8.8'))])
@@ -556,8 +612,12 @@ class RealCaptureTest(unittest.TestCase):
         rest, _ = process.communicate(timeout=120)
         self.assertEqual(process.returncode, 0, rest)
         with open(output, encoding='utf-8') as file:
-            results = {result['ip']: (result['packets_from'], result['packets_to']) for result in json.load(file)}
-        self.assertEqual(results, {'192.0.43.8': (2, 3), '2620:fe::fe': (0, 1)})
+            results = {result['ip']: result for result in json.load(file)}
+        self.assertEqual({ip: (result['packets_from'], result['packets_to']) for ip, result in results.items()},
+                         {'192.0.43.8': (2, 3), '2620:fe::fe': (0, 1)})
+        self.assertGreaterEqual(results['192.0.43.8']['bytes_to'], 3 * 54)
+        self.assertEqual(results['192.0.43.8']['ports'], ['20/tcp'])
+        self.assertEqual(results['192.0.43.8']['first_seen'][:2], '20')
 
 
 if __name__ == '__main__':
