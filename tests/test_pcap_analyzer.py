@@ -1,6 +1,7 @@
 """Run with: python -m unittest discover tests"""
 
 import csv
+import datetime
 import gzip
 import io
 import json
@@ -411,6 +412,7 @@ class AnalyzerTest(unittest.TestCase):
         sniffer = FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8'), ('8.8.8.8', '192.168.1.5'),
                                            ('192.168.1.5', '8.8.8.8'), ('fe80::1', '2620:fe::fe')))
         path = os.path.join(self.directory, 'out.json')
+        started = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=1)
         code, output = self.capture(sniffer, '-o', path)
         self.assertEqual(code, 0, output)
         self.assertTrue(sniffer.stopped.is_set())
@@ -423,6 +425,12 @@ class AnalyzerTest(unittest.TestCase):
             results = json.load(file)
         self.assertEqual([(r['source'], r['ip'], r['packets_to']) for r in results], [
             ('live capture on eth0', '8.8.8.8', 2), ('live capture on eth0', '2620:fe::fe', 1)])
+        # These packets were made by the test, not captured. Scapy gives such packets the time they were made.
+        ended = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=1)
+        for result in results:
+            first, last = (datetime.datetime.fromisoformat(result[field].replace('Z', '+00:00'))
+                           for field in ('first_seen', 'last_seen'))
+            self.assertTrue(started <= first <= last <= ended, (started, first, last, ended))
 
     def test_live_capture_with_limits(self):
         sniffer = FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8')), stops_itself=True)
