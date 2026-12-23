@@ -346,10 +346,14 @@ class Traffic:
             That message is often larger than one packet. Its packets may be repeated or out of order, but the
             first one must come first, since only it shows that a TLS connection starts. """
         data = tcp.payload.original or bytes(tcp.payload)
+        connection = ip.src, tcp.sport, ip.dst, tcp.dport
+        sequence = tcp.seq
+        if tcp.flags & 2:       # SYN, which starts a connection and takes one number, before any data
+            sequence = (sequence + 1) % 2 ** 32
+            if connection in self.hellos and self.hellos[connection][0] != sequence:
+                del self.hellos[connection]     # from an earlier connection with the same ports
         if not data:
             return
-        sequence = tcp.seq + bool(tcp.flags & 2)    # the SYN flag takes one number, before any data
-        connection = ip.src, tcp.sport, ip.dst, tcp.dport
         first, pieces, packets = self.hellos.get(connection, (None, None, 0))
         position = 0 if first is None else (sequence - first) % 2 ** 32
         if first is None or position > MAX_HELLO_SIZE:
