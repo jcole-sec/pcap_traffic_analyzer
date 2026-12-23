@@ -277,17 +277,18 @@ def read_pcap(pcap):
 def retry_delay(response, attempt):
     """ Returns how many seconds to wait before asking a busy service again, or None if that is too long """
     wanted = response.headers.get('Retry-After', '').strip()
-    if wanted.isdigit():
-        delay = int(wanted)
+    if wanted.isascii() and wanted.isdigit():
+        digits = wanted.lstrip('0')
+        delay = int(digits or 0) if len(digits) < 10 else MAX_RETRY_DELAY + 1     # more digits: far too long
     else:
         try:
             # The other form is a moment, such as "Wed, 23 Dec 2026 07:28:00 GMT"
             moment = email.utils.parsedate_to_datetime(wanted)
-        except (TypeError, ValueError):
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=datetime.timezone.utc)
+            delay = math.ceil((moment - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
             return 2 ** attempt     # the service did not say, or not in a form that is understood
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=datetime.timezone.utc)
-        delay = math.ceil((moment - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
     return max(delay, 1) if delay <= MAX_RETRY_DELAY else None
 
 

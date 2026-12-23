@@ -652,7 +652,10 @@ class AnalyzerTest(unittest.TestCase):
         self.assertEqual(self.lookup_after(limited(moment(-60))), ('GOGL', [1], 2), 'a moment that has passed')
         self.assertEqual(self.lookup_after(limited(moment(3600))), ('?', [], 1), 'too long to wait')
         self.assertEqual(self.lookup_after(limited('Wed, 23 Dec 2026 07:28:00')), ('GOGL', [1], 2), 'no time zone means UTC')
-        for unclear in ('soon', '-5', '1.5', ''):
+        self.assertEqual(self.lookup_after(limited('0007')), ('GOGL', [7], 2))
+        self.assertEqual(self.lookup_after(limited('9' * 5000)), ('?', [], 1), 'more digits than can be a number')
+        for unclear in ('soon', '-5', '1.5', '', 'Sat, 01 Jan 0001 00:00:00 +2359' + '9' * 30,
+                        '\u00b2', '\u0663'):  # the last two are digits, but not 0 to 9
             self.assertEqual(self.lookup_after(limited(unclear)), ('GOGL', [1], 2), unclear)
 
     def test_lasting_failures_are_not_asked_again(self):
