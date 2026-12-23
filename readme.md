@@ -54,7 +54,7 @@ Data returned includes:
 - Threatfox's malware type classification (e.g., `botnet_cc`, `payload_delivery`, ...)
 - Threatfox's malware alias or common name (e.g., `Bokbot`, `CobaltStrike`, ...)
 
-A narrow terminal window shows fewer columns: the byte counts need 135 characters and the network range 165. Files saved with `--output` always have everything.
+A narrow terminal window shows fewer columns, so that those it shows are never cut off. The network range and the byte counts are left out first, then the ports and packet counts, and the lookup results last. The line below the table names the hidden columns. A very long host name is shortened with `…`. Files saved with `--output` always have everything.
 
 In the table, `-` means the service has no data for the IP. `?` means the IP was not checked, because the lookup failed or no ThreatFox key is set, so it is **not** a sign that the IP is clean.
 

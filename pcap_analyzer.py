@@ -40,25 +40,31 @@ LIVE_ROWS = 20      # IPs shown while capturing; the final table has all of them
 MAX_HOSTNAMES = 5   # host names kept for each IP
 MAX_PORTS = 50      # ports kept for each IP
 MIN_HOSTNAME_WIDTH = 18
+GOOD_HOSTNAME_WIDTH = 32
+MIN_WRAP_WIDTH = 12
 SHOWN_PORTS = 3     # ports of each IP in the table
 LOOKUP_FIELDS = ('net_range', 'net_name', 'country', 'mal_score', 'mal_type', 'mal_alias')
 EXPORT_FIELDS = ('source', 'ip', 'hostnames', 'ports', 'packets_from', 'packets_to', 'bytes_from', 'bytes_to',
                  'first_seen', 'last_seen', 'ripe_checked', *LOOKUP_FIELDS[:3], 'threatfox_checked', *LOOKUP_FIELDS[3:])
-COLUMNS = (     # heading (short ones on two lines save room), field, style, alignment, narrowest terminal that shows it
+COLUMNS = (     # heading (short ones on two lines save room), field, style, alignment, importance
     ('IP', 'ip', 'cyan', 'left', 0),
-    ('Hostname', 'hostnames', 'cyan', 'left', 0),
-    ('Ports', 'ports', None, 'left', 0),
-    ('Pkts\nFrom', 'packets_from', None, 'right', 0),
-    ('Pkts\nTo', 'packets_to', None, 'right', 0),
-    ('Bytes\nFrom', 'bytes_from', None, 'right', 135),
-    ('Bytes\nTo', 'bytes_to', None, 'right', 135),
-    ('Net Range', 'net_range', 'dim cyan', 'left', 165),
-    ('Net Name', 'net_name', 'dim cyan', 'left', 0),
-    ('Country', 'country', 'dim cyan', 'left', 0),
-    ('Mal\nScore', 'mal_score', 'red', 'left', 0),
-    ('Mal Type', 'mal_type', 'red', 'left', 0),
-    ('Mal Alias', 'mal_alias', 'red', 'left', 0),
+    ('Hostname', 'hostnames', 'cyan', 'left', 1),
+    ('Ports', 'ports', None, 'left', 8),
+    ('Pkts\nFrom', 'packets_from', None, 'right', 7),
+    ('Pkts\nTo', 'packets_to', None, 'right', 7),
+    ('Bytes\nFrom', 'bytes_from', None, 'right', 9),
+    ('Bytes\nTo', 'bytes_to', None, 'right', 9),
+    ('Net Range', 'net_range', 'dim cyan', 'left', 10),
+    ('Net Name', 'net_name', 'dim cyan', 'left', 2),
+    ('Country', 'country', 'dim cyan', 'left', 3),
+    ('Mal\nScore', 'mal_score', 'red', 'left', 4),
+    ('Mal Type', 'mal_type', 'red', 'left', 5),
+    ('Mal Alias', 'mal_alias', 'red', 'left', 6),
 )
+# When the terminal is too narrow for all columns, those with the highest importance number are left out
+# first. The IP always stays. The extras, from this number up, are only shown if nothing has to be squeezed.
+EXTRA_COLUMNS = 9
+NO_WRAP = ('ip', 'hostnames', 'country', 'mal_score')
 
 console = Console()
 
@@ -379,29 +385,57 @@ def display(value, shown=1, width=None):
 
 def build_table(source, rows):
     """ Returns the table, with as many columns as the terminal has room for """
-    columns = [column for column in COLUMNS if console.width >= column[4]]
-    hidden = [column[0].replace('\n', ' ') for column in COLUMNS if column not in columns]
-    caption = f'{NO_RESULT} no data   {NOT_CHECKED} not checked'
-    if hidden:
-        caption += f'\nA wider window or --output also shows: {", ".join(hidden)}'
-
     def cell(row, key, width=None):
         if key.startswith('bytes_'):
             return readable_size(row[key])
         return display(row[key], SHOWN_PORTS if key == 'ports' else 1, width)
 
-    # A long host name gets the room that the other columns leave, so that it cannot squeeze them.
-    # Each column also takes 3 characters for its padding and border.
-    others = sum(3 + max(cell_len(text) for text in [*name.split('\n'), *(cell(row, key) for row in rows)])
-                 for name, key, *_ in columns if key != 'hostnames')
-    hostname_width = max(MIN_HOSTNAME_WIDTH, console.width - 4 - others)
+    def fixed(column):
+        return column[1] in NO_WRAP or column[3] == 'right'
+
+    def width(column, squeezed=False, limit=None):
+        """ Returns the width of a column's content: all of it, or squeezed, the least that shows it properly """
+        name, key = column[:2]
+        texts = [cell(row, key) for row in rows]
+        content = max(map(cell_len, texts), default=0)
+        if key == 'hostnames':     # a long host name is cut off
+            content = min(content, MIN_HOSTNAME_WIDTH if squeezed else limit or content)
+        elif squeezed and not fixed(column):    # it wraps between words, and inside a long word
+            content = min(MIN_WRAP_WIDTH, max((cell_len(word) for text in texts for word in text.split()), default=0))
+        return max(content, *(cell_len(line) for line in name.split('\n')))
+
+    def room(widths):
+        """ Returns the room that is left beside columns of these widths, which also have padding and borders """
+        return console.width - 1 - sum(3 + width for width in widths)
+
+    # When the terminal is too narrow, the least important columns are left out, until the rest fits
+    columns = list(COLUMNS)
+    for importance in sorted({column[4] for column in COLUMNS} - {0}, reverse=True):
+        squeezed = importance < EXTRA_COLUMNS   # the extras are only shown if nothing has to be squeezed for them
+        if room(width(column, squeezed, GOOD_HOSTNAME_WIDTH) for column in columns) >= 0:
+            break
+        columns = [column for column in columns if column[4] != importance]
+    hidden = [column[0].replace('\n', ' ') for column in COLUMNS if column not in columns]
+    caption = f'{NO_RESULT} no data   {NOT_CHECKED} not checked'
+    if hidden:
+        caption += f'\nA wider window or --output also shows: {", ".join(hidden)}'
+
+    # The room that is left goes to the host name first, since it says the most, then to the columns
+    # that would otherwise wrap, and what is still left to a host name that is longer than most.
+    widths = {column: width(column, squeezed=True) for column in columns}
+    hostname = [column for column in columns if column[1] == 'hostnames']
+    for column, limit in [*((column, GOOD_HOSTNAME_WIDTH) for column in hostname),
+                          *((column, None) for column in sorted(columns, key=lambda column: column[4])),
+                          *((column, None) for column in hostname)]:
+        widths[column] += max(0, min(room(widths.values()), width(column, limit=limit) - widths[column]))
+
     table = Table(title=f'Public IPs from {display(source)}', caption=caption)
-    for name, key, style, justify, _ in columns:
-        # The host name gets room first, since it says the most
-        table.add_column(name, style=style, justify=justify, min_width=MIN_HOSTNAME_WIDTH if key == 'hostnames' else None,
-                         no_wrap=key in ('ip', 'hostnames', 'country') or justify == 'right')
+    for column in columns:
+        name, _, style, justify, _ = column
+        table.add_column(name, style=style, justify=justify, no_wrap=fixed(column), overflow='fold', width=widths[column])
     for row in rows:
-        table.add_row(*(cell(row, key, hostname_width if key == 'hostnames' else None) for _, key, *_ in columns))
+        table.add_row(*(cell(row, key, widths[column] if key == 'hostnames' else None)
+                        for column in columns for key in column[1:2]))
     return table
 
 

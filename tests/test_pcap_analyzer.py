@@ -299,18 +299,27 @@ class AnalyzerTest(unittest.TestCase):
         ip = '2606:4700:4700:1235:5678:9abd:def0:1111'
         pcap = self.write_pcap('a.pcap', ip, '8.8.8.8', more=[
             dns_answer(long_name, ip), dns_answer('second.example', ip), dns_answer('short.example', '8.8.8.8')])
-        for width in (100, 140, 200, 400):
+        rows = [{**row, **dict.fromkeys(pcap_analyzer.LOOKUP_FIELDS, 'GOOGLE CLOUD-EXAMPLE')}
+                for row in pcap_analyzer.read_pcap(pcap).rows()]
+        shown_columns = []
+        for width in (64, 80, 100, 140, 200, 500):
             with self.subTest(width=width), mock.patch.object(pcap_analyzer, 'console', Console(file=io.StringIO(), width=width)):
-                pcap_analyzer.console.print(pcap_analyzer.build_table('test', [
-                    {**row, **dict.fromkeys(pcap_analyzer.LOOKUP_FIELDS, '-')} for row in pcap_analyzer.read_pcap(pcap).rows()]))
+                pcap_analyzer.console.print(pcap_analyzer.build_table('test', rows))
                 output = pcap_analyzer.console.file.getvalue()
                 self.assertLessEqual(max(len(line) for line in output.splitlines()), width)
                 row = self.row(output, ip)
-                self.assertEqual((row['IP'], row['Pkts To']), (ip, '1'), 'the other columns are not cut off')
-                shown = row['Hostname']
-                self.assertEqual(shown, long_name + ' +1' if width == 400 else long_name[:len(shown) - 4] + '… +1')
+                shown = row.pop('Hostname')
+                self.assertEqual(shown, long_name + ' +1' if width == 500 else long_name[:len(shown) - 4] + '… +1')
                 self.assertGreaterEqual(len(shown), 18)
                 self.assertEqual(self.row(output, '8.8.8.8')['Hostname'], 'short.example')
+                # Whatever else is shown is shown whole, and the rest is named below the table
+                self.assertEqual(row.pop('IP'), ip)
+                self.assertEqual(row.get('Pkts To', '1'), '1')
+                self.assertNotIn('…', ''.join([*row, *row.values()]))
+                self.assertEqual('also shows' in output, len(row) + 2 < len(pcap_analyzer.COLUMNS))
+                shown_columns.append(len(row) + 2)
+        self.assertEqual(shown_columns, sorted(shown_columns), 'a wider terminal shows more')
+        self.assertEqual((shown_columns[0], shown_columns[-1]), (2, len(pcap_analyzer.COLUMNS)))
         saved = {result['ip']: result['hostnames'] for result in self.export('out.json')}
         self.assertEqual(saved[ip], [long_name, 'second.example'], 'saved files keep the whole name')
 
@@ -391,6 +400,10 @@ class AnalyzerTest(unittest.TestCase):
         expected = ['IP', 'Hostname', 'Ports', 'Pkts From', 'Pkts To', 'Net Name', 'Country', 'Mal Score', 'Mal Type',
                     'Mal Alias']
         for width, columns, hidden in (
+                (30, ['IP'], 'Hostname, Ports, Pkts From'),
+                (60, ['IP', 'Hostname', 'Net Name', 'Country'], 'Ports, Pkts From, Pkts To, Bytes From'),
+                (80, ['IP', 'Hostname', 'Net Name', 'Country', 'Mal Score', 'Mal Type'], 'Ports, Pkts From, Pkts To, Bytes From'),
+                (100, expected[:2] + expected[3:], 'Ports, Bytes From, Bytes To, Net Range'),
                 (120, expected, 'Bytes From, Bytes To, Net Range'),
                 (140, expected[:5] + ['Bytes From', 'Bytes To'] + expected[5:], 'Net Range'),
                 (170, expected[:5] + ['Bytes From', 'Bytes To', 'Net Range'] + expected[5:], None)):
@@ -400,9 +413,10 @@ class AnalyzerTest(unittest.TestCase):
                 with mock.patch.object(pcap_analyzer, 'console', Console(file=self.output, width=width)):
                     output = self.run_main()[1]
                 self.assertEqual(list(self.row(output, '8.8.8.8')), columns)
-                self.assertEqual(self.row(output, '8.8.8.8')['Hostname'][:17], 'a-long-host-name.')
-                self.assertEqual('A wider window or --output also shows' in output, hidden is not None)
-                self.assertIn(hidden or 'not checked', output)
+                self.assertEqual(self.row(output, '8.8.8.8').get('Hostname', 'a-long-host-name.')[:17], 'a-long-host-name.')
+                self.assertLessEqual(max(len(line) for line in output.splitlines() if line[:1] in '┏┃┡│└┌├'), width)
+                self.assertEqual('A wider window or --output also shows' in ' '.join(output.split()), hidden is not None)
+                self.assertIn(hidden or 'not checked', ' '.join(output.split()))
 
     def test_live_capture_shows_hostnames(self):
         sniffer = FakeSniffer([dns_answer('example.com', '8.8.8.8'), *self.packets(('192.168.1.5', '8.8.8.8'))])
