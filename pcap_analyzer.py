@@ -60,6 +60,10 @@ MAX_HELLOS = 100    # TLS connections whose first message is waiting for its nex
 MAX_HELLO_SIZE = 2 ** 14        # bytes of such a message that are kept
 MAX_HELLO_PACKETS = 100         # packets of such a message that are read. Usually there are one to three.
 MAX_PORTS = 50      # ports kept for each IP
+# The start of an unencrypted HTTP request to the server itself, up to the line with the name of the host.
+# Requests to a proxy start with a full address or CONNECT instead, and name another server.
+HTTP_REQUEST = re.compile(rb'[A-Za-z0-9!#$%&\'*+.^_`|~-]+ [/*][^\r\n]* HTTP/1\.[01]\r\n'
+                          rb'(?:[^\r\n]+\r\n)*?(?i:host):[ \t]*([a-zA-Z0-9._-]+)(?::[0-9]*)?[ \t]*\r\n')
 MIN_HOSTNAME_WIDTH = 18
 GOOD_HOSTNAME_WIDTH = 32
 MIN_WRAP_WIDTH = 12
@@ -242,6 +246,14 @@ def clean_hostname(name):
     return ''.join(character if '!' <= character <= '~' else '?' for character in text)
 
 
+def is_ip(text):
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
 def first_message(data):
     """ Returns the first message of a TLS connection, which can be spread over several records, and whether
         the rest of it is still to come """
@@ -370,7 +382,8 @@ class Traffic:
                 names.append(name)
 
     def learn_server_name(self, ip, tcp):
-        """ Learns the name of the server from the first message of a TLS connection, which is not encrypted.
+        """ Learns the name of the server from an unencrypted HTTP request, if its first packet has the name, or
+            from the first message of a TLS connection, which is not encrypted either.
             That message is often larger than one packet. Its packets may be repeated or out of order, but the
             first one must come first, since only it shows that a TLS connection starts. """
         data = tcp.payload.original or bytes(tcp.payload)
@@ -381,6 +394,12 @@ class Traffic:
             if connection in self.hellos and self.hellos[connection][0] != sequence:
                 del self.hellos[connection]     # from an earlier connection with the same ports
         if not data:
+            return
+        request = HTTP_REQUEST.match(data)
+        if request:
+            name = clean_hostname(request[1])
+            if not is_ip(name):
+                self.add_hostname(ip.dst, name)
             return
         first, pieces, packets = self.hellos.get(connection, (None, None, 0))
         position = 0 if first is None else (sequence - first) % 2 ** 32
