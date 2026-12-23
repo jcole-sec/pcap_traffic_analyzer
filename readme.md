@@ -92,8 +92,8 @@ $env:THREATFOX_API_KEY = "<your key>"      # PowerShell
 
 ```
 usage: pcap_analyzer.py [-h] [-d DIRECTORY | -i INTERFACE | --list-interfaces]
-                        [--duration SECONDS] [--count PACKETS] [--no-lookup]
-                        [-o FILE]
+                        [--duration SECONDS] [--count PACKETS]
+                        [--filter EXPRESSION] [--no-lookup] [-o FILE]
 
 pcap_analyzer.py is a script that will:
     * recurse through a provided directory to identify pcaps,
@@ -112,6 +112,8 @@ options:
   --list-interfaces     Show the network interfaces that can be captured from.
   --duration SECONDS    With --interface: stop after this many seconds.
   --count PACKETS       With --interface: stop after this many packets.
+  --filter EXPRESSION   With --interface: only capture the packets that match this filter,
+                        in tcpdump syntax, such as "tcp port 443" or "not port 22".
   --no-lookup           Send nothing to RIPE or ThreatFox. Shows what the traffic itself tells.
   -o FILE, --output FILE
                         Also save the results to a .csv or .json file.
@@ -129,10 +131,12 @@ Watch the public IPs in live traffic. The table updates while it runs and shows 
 python3 pcap_analyzer.py --list-interfaces
 sudo python3 pcap_analyzer.py -i eth0
 sudo -E python3 pcap_analyzer.py -i eth0 --duration 60 -o results.json
+sudo python3 pcap_analyzer.py -i eth0 --filter "tcp port 443"
 ```
 
 - Needs root on Linux and macOS (`sudo -E` keeps `THREATFOX_API_KEY`). On Windows, install [Npcap](https://npcap.com/) and use an administrator terminal.
 - Every public IP the computer talks to during the capture is sent to RIPE and, if a key is set, to ThreatFox, unless you add `--no-lookup`. Only capture on networks you are allowed to monitor.
+- `--filter` captures only the packets that match, in [tcpdump syntax](https://www.tcpdump.org/manpages/pcap-filter.7.html): `"tcp port 443"`, `"not port 22"`, `"host 192.0.2.7"`. A filter with a mistake is reported before the capture starts. Filters need libpcap, which Linux and macOS usually have and which comes with Npcap on Windows.
 - The packets themselves are not saved.
 
 ### Saving results

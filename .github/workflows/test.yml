@@ -29,6 +29,10 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # Capture filters are checked with libpcap
+      - name: Install libpcap
+        run: sudo apt-get install -y --no-install-recommends libpcap0.8
+
       - name: Run tests
         run: python -m unittest discover tests
 
