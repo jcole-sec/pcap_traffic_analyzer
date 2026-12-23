@@ -41,6 +41,7 @@ def response(body, status=200):
     return result
 
 
+LOADED = datetime.datetime.now(datetime.timezone.utc)
 LINK = Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02')  # without it, Scapy asks the network for addresses
 
 
@@ -432,7 +433,6 @@ class AnalyzerTest(unittest.TestCase):
         sniffer = FakeSniffer(self.packets(('192.168.1.5', '8.8.8.8'), ('8.8.8.8', '192.168.1.5'),
                                            ('192.168.1.5', '8.8.8.8'), ('fe80::1', '2620:fe::fe')))
         path = os.path.join(self.directory, 'out.json')
-        started = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=1)
         code, output = self.capture(sniffer, '-o', path)
         self.assertEqual(code, 0, output)
         self.assertTrue(sniffer.stopped.is_set())
@@ -445,7 +445,9 @@ class AnalyzerTest(unittest.TestCase):
             results = json.load(file)
         self.assertEqual([(r['source'], r['ip'], r['packets_to']) for r in results], [
             ('live capture on eth0', '8.8.8.8', 2), ('live capture on eth0', '2620:fe::fe', 1)])
-        # These packets were made by the test, not captured. Scapy gives such packets the time they were made.
+        # These packets were made by the test, not captured. Scapy gives a packet the time it was made,
+        # and a packet built on LINK takes over the time of LINK, which was made when this file was loaded.
+        started = LOADED - datetime.timedelta(seconds=1)
         ended = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=1)
         for result in results:
             first, last = (datetime.datetime.fromisoformat(result[field].replace('Z', '+00:00'))
