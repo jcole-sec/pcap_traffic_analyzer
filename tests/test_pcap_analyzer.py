@@ -544,14 +544,19 @@ class AnalyzerTest(unittest.TestCase):
         self.write_pcap('a.pcap', '8.8.8.8')
         path = os.path.join(self.directory, 'results.json')
         same = os.path.join(self.directory, '.', 'results.json')
-        for exists in (False, True):
-            with self.subTest(exists=exists), mock.patch('sys.stderr', io.StringIO()) as shown, \
-                    self.assertRaises(SystemExit) as stop:
-                self.run_main('--cache', path, '-o', same)
+
+        def assert_rejected(output):
+            with self.subTest(output=output, exists=os.path.exists(path)), \
+                    mock.patch('sys.stderr', io.StringIO()) as shown, self.assertRaises(SystemExit) as stop:
+                self.run_main('--cache', path, '-o', output)
             self.assertEqual(stop.exception.code, 2)
             self.assertIn('must be different files', shown.getvalue())
             self.request.assert_not_called()
-            open(path, 'w').close()
+
+        assert_rejected(same)
+        assert_rejected(os.path.join(self.directory, 'Results.JSON'))
+        open(path, 'w').close()
+        assert_rejected(same)
         os.unlink(path)
         code, _ = self.run_main('--cache', os.path.join(self.directory, 'lookups.json'), '-o', path)
         self.assertEqual(code, 0)

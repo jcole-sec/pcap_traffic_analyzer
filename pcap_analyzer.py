@@ -209,10 +209,11 @@ def parse_arguments(argv=None):
 
 
 def same_file(one, other):
-    """ Whether two paths lead to the same file, which may not exist yet """
+    """ Whether two paths lead to the same file, which may not exist yet. For new files, names that only
+        differ in upper and lower case count as the same, as they are on Windows and usually on macOS. """
     if os.path.exists(one) and os.path.exists(other):
         return os.path.samefile(one, other)
-    return os.path.normcase(os.path.realpath(one)) == os.path.normcase(os.path.realpath(other))
+    return os.path.realpath(one).casefold() == os.path.realpath(other).casefold()
 
 
 def get_pcaps(srcdir):
