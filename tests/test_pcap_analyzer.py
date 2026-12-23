@@ -1,7 +1,9 @@
 """Run with: python -m unittest discover tests"""
 
+import csv
 import gzip
 import io
+import json
 import os
 import sys
 import tempfile
@@ -71,10 +73,10 @@ class AnalyzerTest(unittest.TestCase):
             for ip in ips])
         return path
 
-    def run_main(self, key=KEY):
+    def run_main(self, *args, key=KEY):
         if key:
             os.environ['THREATFOX_API_KEY'] = key
-        code = pcap_analyzer.main(['-d', self.directory])
+        code = pcap_analyzer.main(['-d', self.directory, *args])
         return code, self.output.getvalue()
 
     def cells(self, output, ip):
@@ -119,6 +121,72 @@ class AnalyzerTest(unittest.TestCase):
         self.assertEqual(self.cells(output, '2620:fe::fe')[1:3], ['0', '1'])
         positions = [output.index(f' {ip} ') for ip in ('8.8.8.8', '9.9.9.9', '1.1.1.1')]
         self.assertEqual(positions, sorted(positions), 'the busiest IP comes first')
+
+    def export(self, name, key=KEY):
+        path = os.path.join(self.directory, name)
+        code, output = self.run_main('-o', path, key=key)
+        self.assertEqual(code, 0, output)
+        with open(path, encoding='utf-8', newline='') as file:
+            return json.load(file) if name.lower().endswith('.json') else list(csv.DictReader(file))
+
+    def test_json_export(self):
+        pcap = self.write_pcap('a.pcap', '8.8.8.8', '9.9.9.9')
+        self.threatfox = response({'query_status': 'ok', 'data': [ioc('8.8.8.8:443', 75)]})
+        self.assertEqual(self.export('out.JSON'), [
+            {'pcap': pcap, 'ip': '8.8.8.8', 'packets_from': 0, 'packets_to': 1, 'ripe_checked': True,
+             'net_range': '8.8.8.0/24', 'net_name': 'GOGL', 'country': 'US', 'threatfox_checked': True,
+             'mal_score': 75, 'mal_type': 'botnet_cc', 'mal_alias': 'BokBot,IceID'},
+            {'pcap': pcap, 'ip': '9.9.9.9', 'packets_from': 0, 'packets_to': 1, 'ripe_checked': True,
+             'net_range': '8.8.8.0/24', 'net_name': 'GOGL', 'country': 'US', 'threatfox_checked': True,
+             'mal_score': None, 'mal_type': None, 'mal_alias': None}])
+
+    def test_export_marks_ips_that_were_not_checked(self):
+        self.write_pcap('a.pcap', '8.8.8.8')
+        self.ripe = requests.ConnectionError()
+        result, = self.export('out.json', key=None)
+        self.assertEqual((result['ripe_checked'], result['threatfox_checked']), (False, False))
+        self.assertEqual((result['net_name'], result['mal_score']), (None, None))
+        result, = self.export('out.csv', key=None)
+        self.assertEqual((result['threatfox_checked'], result['mal_score']), ('False', ''))
+
+    def test_csv_export_is_safe_to_open_in_a_spreadsheet(self):
+        self.write_pcap('a.pcap', '8.8.8.8')
+        self.write_pcap('b.pcap', '9.9.9.9')
+        self.ripe = response({'data': {'records': [[
+            {'key': 'netname', 'value': '=HYPERLINK("x","Größe, 1")'}, {'key': 'country', 'value': '@SUM(1)'}]]}})
+        results = self.export('out.csv')
+        self.assertEqual([result['ip'] for result in results], ['8.8.8.8', '9.9.9.9'])
+        self.assertEqual(results[0]['net_name'], '\'=HYPERLINK("x","Größe, 1")')
+        self.assertEqual(results[0]['country'], "'@SUM(1)")
+        self.assertEqual(results[0]['net_range'], '')
+        self.assertEqual(self.export('out.json')[0]['net_name'], '=HYPERLINK("x","Größe, 1")')
+
+    def test_formulas_are_recognized(self):
+        for start in ('', ' ', '\t', '\r', '\n', '\r\n', '\xa0'):
+            for sign in '=+-@＝＋－＠':
+                text = f'{start}{sign}1+1'
+                self.assertEqual(pcap_analyzer.spreadsheet_safe(text), f"'{text}")
+        for value in ('GOGL', '8.8.8.0/24', 'A-B=C', '', None, True, 75):
+            self.assertEqual(pcap_analyzer.spreadsheet_safe(value), value)
+
+    def test_export_replaces_old_results(self):
+        with open(os.path.join(self.directory, 'out.json'), 'w') as file:
+            file.write('old results')
+        self.assertEqual(self.export('out.json'), [])
+
+    def test_export_problems(self):
+        self.write_pcap('a.pcap', '8.8.8.8')
+        os.mkdir(os.path.join(self.directory, 'folder.csv'))
+        for name in ('out.txt', '', 'folder.csv', os.path.join('missing', 'out.csv')):
+            with self.subTest(name=name), self.assertRaises(SystemExit) as stop, \
+                    mock.patch('sys.stderr', io.StringIO()):
+                self.run_main('-o', name and os.path.join(self.directory, name))
+            self.assertEqual(stop.exception.code, 2)
+        self.assertEqual(self.request.call_count, 0, 'found before any lookup')
+        with mock.patch.object(pcap_analyzer, 'save_results', side_effect=OSError('disk full')):
+            code, output = self.run_main('-o', os.path.join(self.directory, 'out.csv'))
+        self.assertEqual(code, 1)
+        self.assertIn('disk full', output)
 
     def test_every_capture_format_is_found(self):
         os.mkdir(os.path.join(self.directory, 'sub'))

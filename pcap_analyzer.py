@@ -1,8 +1,10 @@
 """Extract the public IP addresses from pcap files and show what is known about them."""
 
 import argparse
+import csv
 import gzip
 import ipaddress
+import json
 import os
 import re
 import sys
@@ -26,6 +28,9 @@ THREATFOX_KEY_VARIABLE = 'THREATFOX_API_KEY'
 TIMEOUT = 30        # seconds
 NO_RESULT = '-'     # the service has no data
 NOT_CHECKED = '?'   # the lookup failed or was skipped, so nothing is known
+FORMULA_STARTS = tuple('=+-@＝＋－＠')     # including the full-width forms
+EXPORT_FIELDS = ('pcap', 'ip', 'packets_from', 'packets_to', 'ripe_checked', 'net_range', 'net_name', 'country',
+                 'threatfox_checked', 'mal_score', 'mal_type', 'mal_alias')
 
 console = Console()
 
@@ -49,9 +54,19 @@ def parse_arguments(argv=None):
         help='The directory path to scan for pcap files.\nDefault value: [current directory]',
         default=os.getcwd(),
     )
+    parser.add_argument(
+        '-o', '--output', metavar='FILE',
+        help='Also save the results to a .csv or .json file.\nAn existing file is replaced.',
+    )
     args = parser.parse_args(argv)
     if not os.path.isdir(args.directory):
         parser.error(f'not a directory: {args.directory}')
+    if args.output is not None:
+        # Checked now, so a long run doesn't end without its results
+        if not args.output.lower().endswith(('.csv', '.json')):
+            parser.error('the output file must end in .csv or .json')
+        if os.path.isdir(args.output) or not os.path.isdir(os.path.dirname(args.output) or '.'):
+            parser.error(f'cannot create the output file: {args.output}')
     return args
 
 
@@ -192,13 +207,57 @@ def build_table(pcap, rows):
     return table
 
 
+def export_row(pcap, row):
+    """ Returns a table row as a dictionary, with None where there is no data """
+    ip, sent, received, *details = row
+    network, threat = details[:3], details[3:]
+    checked = [part != [NOT_CHECKED] * 3 for part in (network, threat)]
+    network, threat = ([None if value in (NO_RESULT, NOT_CHECKED) else value for value in part]
+                       for part in (network, threat))
+    if threat[0] is not None:
+        threat[0] = int(threat[0])
+    return dict(zip(EXPORT_FIELDS, (pcap, ip, sent, received, checked[0], *network, checked[1], *threat)))
+
+
+def spreadsheet_safe(value):
+    """ Returns text that a spreadsheet could run as a formula with a leading quote, which stops that """
+    if isinstance(value, str) and (value[:1].isspace() or value.startswith(FORMULA_STARTS)):
+        return f"'{value}"
+    return value
+
+
+def save_results(path, results):
+    with open(path, 'w', encoding='utf-8', newline='') as file:
+        if path.lower().endswith('.json'):
+            json.dump(results, file, indent=2, ensure_ascii=False)
+            file.write('\n')
+            return
+        writer = csv.DictWriter(file, EXPORT_FIELDS)
+        writer.writeheader()
+        for result in results:
+            writer.writerow({name: spreadsheet_safe(value) for name, value in result.items()})
+
+
+def finish(output, results, code):
+    """ Saves the results if asked to, and returns the exit code """
+    if output is None:
+        return code
+    try:
+        save_results(output, results)
+    except OSError as error:
+        console.print(f'[red]\\[!] Could not save {escape(output)}: {escape(str(error))}[/red]')
+        return 1
+    console.print(f'\\[*] Saved {len(results)} results to {escape(output)}')
+    return code
+
+
 def main(argv=None):
-    """ Returns 0, or 1 if a pcap could not be read """
+    """ Returns 0, or 1 if a pcap could not be read or the results could not be saved """
     args = parse_arguments(argv)
     pcaps = get_pcaps(args.directory)
     if not pcaps:
         console.print(f'\\[*] No PCAPs found in {escape(args.directory)}')
-        return 0
+        return finish(args.output, [], 0)
     console.print('\\[*] PCAPs found:')
     for pcap in pcaps:
         console.print(f'    {escape(pcap)}')
@@ -208,6 +267,7 @@ def main(argv=None):
         console.print(f'[yellow]\\[!] {THREATFOX_KEY_VARIABLE} is not set, so the IPs are not checked for malware.[/yellow]')
 
     enricher = Enricher(key)
+    results = []
     unreadable = 0
     for pcap in pcaps:
         console.print(f'\n\\[*] Processing PCAP: {escape(pcap)}\n')
@@ -222,7 +282,8 @@ def main(argv=None):
         rows = [(ip, sent[ip], received[ip], *enricher.lookup(ip)) for ip in track(ips, console=console)]
         console.print()
         console.print(build_table(pcap, rows))
-    return 1 if unreadable else 0
+        results.extend(export_row(pcap, row) for row in rows)
+    return finish(args.output, results, 1 if unreadable else 0)
 
 
 if __name__ == '__main__':
