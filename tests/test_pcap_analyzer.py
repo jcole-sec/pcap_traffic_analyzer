@@ -457,8 +457,14 @@ class AnalyzerTest(unittest.TestCase):
             for position in range(7, 30000, 4000):
                 traffic.add(IP(bytes(IP(dst='8.8.8.8') / TCP(sport=port, seq=position) / Raw(b'x' * 4000))))
         self.assertLessEqual(len(traffic.hellos), pcap_analyzer.MAX_HELLOS)
-        for _, pieces in traffic.hellos.values():
+        for _, pieces, _ in traffic.hellos.values():
             self.assertLessEqual(sum(map(len, pieces.values())), pcap_analyzer.MAX_HELLO_SIZE)
+
+    def test_tls_messages_in_too_many_packets_are_given_up(self):
+        hello = client_hello('www.example.com')
+        most = pcap_analyzer.MAX_HELLO_PACKETS
+        self.assertEqual(self.hostnames(*tls_packets(hello, sizes=[1] * most)), {'8.8.8.8': ['www.example.com']})
+        self.assertEqual(self.hostnames(*tls_packets(hello, sizes=[1] * (most + 1))), {'8.8.8.8': []})
 
     def test_damaged_tls_messages_are_ignored(self):
         hello = client_hello('www.example.com')
