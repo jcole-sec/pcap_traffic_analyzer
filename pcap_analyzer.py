@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import zlib
+from collections import Counter
 
 import requests
 from rich.console import Console
@@ -21,7 +22,7 @@ from rich.progress import track
 from rich.table import Table
 from scapy.error import Scapy_Exception
 from scapy.layers.dns import DNS
-from scapy.layers.inet import IP
+from scapy.layers.inet import IP, TCP, UDP
 from scapy.layers.inet6 import IPv6
 from scapy.utils import PcapReader
 
@@ -35,12 +36,15 @@ NOT_CHECKED = '?'   # the lookup failed or was skipped, so nothing is known
 FORMULA_STARTS = tuple('=+-@＝＋－＠')     # including the full-width forms
 LIVE_ROWS = 20      # IPs shown while capturing; the final table has all of them
 MAX_HOSTNAMES = 5   # host names kept for each IP
+MAX_PORTS = 50      # ports kept for each IP
+SHOWN_PORTS = 3     # ports of each IP in the table
 LOOKUP_FIELDS = ('net_range', 'net_name', 'country', 'mal_score', 'mal_type', 'mal_alias')
-EXPORT_FIELDS = ('source', 'ip', 'hostnames', 'packets_from', 'packets_to', 'ripe_checked', *LOOKUP_FIELDS[:3],
+EXPORT_FIELDS = ('source', 'ip', 'hostnames', 'ports', 'packets_from', 'packets_to', 'ripe_checked', *LOOKUP_FIELDS[:3],
                  'threatfox_checked', *LOOKUP_FIELDS[3:])
 COLUMNS = (     # heading, field, style, alignment
     ('IP', 'ip', 'cyan', 'left'),
     ('Hostname', 'hostnames', 'cyan', 'left'),
+    ('Ports', 'ports', None, 'left'),
     ('Pkts From', 'packets_from', None, 'right'),
     ('Pkts To', 'packets_to', None, 'right'),
     ('Net Range', 'net_range', 'dim cyan', 'left'),
@@ -148,6 +152,32 @@ def clean_hostname(name):
     return ''.join(character if '!' <= character <= '~' else '?' for character in text)
 
 
+def service_port(packet):
+    """ Returns the port a packet is for, such as (443, 'tcp'), or None """
+    for layer, name in ((TCP, 'tcp'), (UDP, 'udp')):
+        if layer in packet:
+            # The lower port is usually the service, and the higher one the client's temporary port
+            return min(packet[layer].sport, packet[layer].dport), name
+    return None
+
+
+def count_port(ports, port):
+    """ Counts a port, keeping only the MAX_PORTS busiest so that a port scan cannot use up the memory """
+    if port in ports or len(ports) < MAX_PORTS:
+        ports[port] += 1
+    else:
+        # The "space-saving" method: the new port takes over the place and count of the least used
+        # one. A port that gets busy later then still rises to the top.
+        least_used = min(ports, key=ports.get)
+        ports[port] = ports.pop(least_used) + 1
+
+
+def busiest_ports(ports):
+    """ Returns ports as text such as 443/tcp, with the most used first """
+    ordered = sorted(ports.items(), key=lambda item: (-item[1], item[0]))
+    return [f'{port}/{protocol}' for (port, protocol), _ in ordered]
+
+
 class Traffic:
     """Counts the packets of each public IP, and collects the host names that resolved to it."""
 
@@ -158,20 +188,23 @@ class Traffic:
 
     def add(self, packet):
         with self.lock:
+            port = service_port(packet)
             for layer in (IP, IPv6):
                 if layer in packet:
-                    self.count(packet[layer].src, 'packets_from')
-                    self.count(packet[layer].dst, 'packets_to')
+                    self.count(packet[layer].src, 'packets_from', port)
+                    self.count(packet[layer].dst, 'packets_to', port)
             if DNS in packet:
                 try:
                     self.learn_hostnames(packet[DNS])
                 except (AttributeError, IndexError, TypeError, ValueError):
                     pass  # a damaged DNS message
 
-    def count(self, ip, direction):
+    def count(self, ip, direction, port):
         if public_address(ip):
-            counters = self.ips.setdefault(ip, {'packets_from': 0, 'packets_to': 0})
+            counters = self.ips.setdefault(ip, {'packets_from': 0, 'packets_to': 0, 'ports': Counter()})
             counters[direction] += 1
+            if port:
+                count_port(counters['ports'], port)
 
     def learn_hostnames(self, dns):
         if not dns.qr or not dns.qd:
@@ -189,8 +222,8 @@ class Traffic:
     def rows(self, limit=None):
         """ Returns what is known about each public IP, with the busiest first """
         with self.lock:
-            rows = [{'ip': ip, 'hostnames': list(self.hostnames.get(ip, ())), **counters}
-                    for ip, counters in self.ips.items()]
+            rows = [{'ip': ip, 'hostnames': list(self.hostnames.get(ip, ())), **counters,
+                     'ports': busiest_ports(counters['ports'])} for ip, counters in self.ips.items()]
 
         def order(row):
             address = public_address(row['ip'])
@@ -307,10 +340,10 @@ class Enricher:
         return {**row, **dict(zip(LOOKUP_FIELDS, result))}
 
 
-def display(value):
+def display(value, shown=1):
     """ Returns a value as text for the table, without characters that could change the terminal """
     if isinstance(value, list):
-        value = (value[0] + (f' +{len(value) - 1}' if len(value) > 1 else '')) if value else NO_RESULT
+        value = ', '.join(value[:shown]) + (f' +{len(value) - shown}' if len(value) > shown else '') or NO_RESULT
     return escape(''.join(character if character.isprintable() else ' ' for character in str(value)))
 
 
@@ -320,7 +353,7 @@ def build_table(source, rows):
     for name, _, style, justify in COLUMNS:
         table.add_column(name, style=style, justify=justify, no_wrap=name == 'IP')
     for row in rows:
-        table.add_row(*(display(row[key]) for _, key, _, _ in COLUMNS))
+        table.add_row(*(display(row[key], SHOWN_PORTS if key == 'ports' else 1) for _, key, _, _ in COLUMNS))
     return table
 
 
