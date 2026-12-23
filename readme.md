@@ -20,12 +20,23 @@ Anticipated users include:
 
 ## How?
 
+```mermaid
+flowchart LR
+    A[Directory] -->|search recursively| B[pcap files]
+    B -->|Scapy| C[Source and<br>destination IPs]
+    C -->|remove duplicates,<br>private and reserved| D[Public IPs]
+    D --> E[RIPE:<br>network and country]
+    D -->|if an API key is set| F[ThreatFox:<br>malware details]
+    E --> G[Results table<br>per pcap]
+    F --> G
+```
+
 Script steps:
 - Use `os.walk()` to retrieve a list of pcaps recursively from a directory
 - Use Scapy's `rdpcap` function to parse source and destination IP address values and append to list for unique values
-- Use IPy's `iptype()` function to identify public IP addresses
+- Use Python's `ipaddress` module to identify public IP addresses
 - Use RIR data to provide IP enrichment data. The script leverages the RIPE API, which is capable of retrieving other RIR data (ARIN, LACNIC, etc.)
-- Use ThreatFox's API to identify and characterize malicious IPs
+- Use ThreatFox's API to identify and characterize malicious IPs (needs a free API key)
 - Return enriched IP data to the user via a color-formated graph to aid in visual analysis
 
 Data returned includes:
@@ -37,6 +48,10 @@ Data returned includes:
 - Threatfox's malware type classification (e.g., `botnet_cc`, `payload_delivery`, ...)
 - Threatfox's malware alias or common name (e.g., `Bokbot`, `CobaltStrike`, ...)
 
+In the table, `-` means the service has no data for the IP. `?` means the IP was not checked, because the lookup failed or no ThreatFox key is set, so it is **not** a sign that the IP is clean.
+
+The public IPs found are sent to RIPE and, if a key is set, to ThreatFox. Nothing else from the pcaps leaves your computer.
+
 ### API references
 - [RIPE Whois API](https://stat.ripe.net/docs/02.data-api/whois.html)
 - [Threatfox API](https://threatfox.abuse.ch/api)
@@ -44,13 +59,22 @@ Data returned includes:
 ## Future Improvements
 
 - [ ] Include support for live data capture via Scapy (real-time monitoring). 
-- [ ] Additional IP data enrichments (_Greynoise API function included, but not implemented as it relies on registration for key_)
+- [ ] Additional IP data enrichments (e.g., Greynoise, which needs a key)
 - [ ] Add counters and directionality (source or destination)
 
 ## Install
 
 ```
 pip3 install -r requirements.txt
+```
+
+Requires Python 3.10 or later.
+
+To check IPs against ThreatFox, get a free key from [auth.abuse.ch](https://auth.abuse.ch/) and set it as an environment variable. Don't save it in this repository.
+
+```
+export THREATFOX_API_KEY="<your key>"      # Linux, macOS
+$env:THREATFOX_API_KEY = "<your key>"      # PowerShell
 ```
 
 ## Usage
@@ -70,7 +94,16 @@ options:
                         The directory path to scan for pcap files.
                         Default value: [current directory]
 
-For support, contact https://github.com/jcole-sec.
+Set THREATFOX_API_KEY to check the IPs against ThreatFox.
+A free key is available from https://auth.abuse.ch/
+```
+
+The exit code is 0, or 1 if a pcap could not be read (the others are still processed).
+
+Run the tests, which need no network access or key:
+
+```
+python3 -m unittest discover tests
 ```
 
 ## Demonstration
