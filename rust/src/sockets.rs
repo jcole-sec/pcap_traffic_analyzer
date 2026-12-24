@@ -60,23 +60,52 @@ mod system {
         loopback: bool,
     }
 
-    /// Reads a number that Linux shows about an interface
-    fn detail(interface: &str, name: &str) -> Option<u32> {
-        let text = std::fs::read_to_string(format!("/sys/class/net/{interface}/{name}")).ok()?;
-        let text = text.trim();
-        match text.strip_prefix("0x") {
-            Some(hexadecimal) => u32::from_str_radix(hexadecimal, 16).ok(),
-            None => text.parse().ok(),
+    /// Asks Linux for the kind and the flags of an interface. The answers are those of the network that the
+    /// program runs in, which the files under /sys are not always.
+    fn details(name: &CString) -> Option<(u32, u32)> {
+        let bytes = name.as_bytes_with_nul();
+        // SAFETY: the request holds the name with its 0 byte, and Linux fills in the part that was asked for
+        unsafe {
+            let mut request: libc::ifreq = std::mem::zeroed();
+            if bytes.len() > request.ifr_name.len() {
+                return None;
+            }
+            for (to, from) in request.ifr_name.iter_mut().zip(bytes) {
+                *to = *from as libc::c_char;
+            }
+            let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            if socket < 0 {
+                return None;
+            }
+            let socket = OwnedFd::from_raw_fd(socket);
+            if libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFHWADDR, &raw mut request) != 0 {
+                return None;
+            }
+            let kind = u32::from(request.ifr_ifru.ifru_hwaddr.sa_family);
+            if libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS, &raw mut request) != 0 {
+                return None;
+            }
+            Some((kind, request.ifr_ifru.ifru_flags as u16 as u32))
         }
     }
 
     pub fn interfaces() -> Result<Vec<(String, String)>, CaptureError> {
-        let entries = std::fs::read_dir("/sys/class/net").map_err(|error| CaptureError::Other(error.to_string()))?;
-        let mut found: Vec<(bool, String)> = entries
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .filter(|name| detail(name, "type").is_some())
-            .map(|name| (detail(&name, "type") == Some(KIND_LOOPBACK), name))
-            .collect();
+        let mut found = Vec::new();
+        // SAFETY: the list ends with an entry without a name, and is read before it is freed
+        unsafe {
+            let list = libc::if_nameindex();
+            if list.is_null() {
+                return Err(CaptureError::Other(Error::last_os_error().to_string()));
+            }
+            let mut entry = list;
+            while !(*entry).if_name.is_null() {
+                let name = std::ffi::CStr::from_ptr((*entry).if_name).to_owned();
+                let loopback = details(&name).is_some_and(|(kind, _)| kind == KIND_LOOPBACK);
+                found.push((loopback, name.to_string_lossy().into_owned()));
+                entry = entry.add(1);
+            }
+            libc::if_freenameindex(list);
+        }
         found.sort(); // loopback last, as libpcap lists it
         Ok(found.into_iter().map(|(_, name)| (name, String::new())).collect())
     }
@@ -91,8 +120,8 @@ mod system {
     }
 
     pub fn open(interface: &str) -> Result<(Source, u32), CaptureError> {
-        let plain_name = !interface.is_empty() && !interface.contains(['/', '\0']) && !interface.starts_with('.');
-        let (true, Some(kind)) = (plain_name, detail(interface, "type")) else {
+        let name = CString::new(interface).map_err(|_| CaptureError::UnknownInterface)?;
+        let Some((kind, flags)) = details(&name) else {
             return Err(CaptureError::UnknownInterface);
         };
         let link_type = match kind {
@@ -100,7 +129,6 @@ mod system {
             KIND_NONE => LINK_RAW,
             _ => return Err(CaptureError::Other("this kind of interface can only be read with libpcap".into())),
         };
-        let name = CString::new(interface).map_err(|_| CaptureError::UnknownInterface)?;
         // SAFETY: the name ends with a 0 byte
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
         if index == 0 {
@@ -115,7 +143,7 @@ mod system {
             }
             OwnedFd::from_raw_fd(socket)
         };
-        if detail(interface, "flags").is_some_and(|flags| flags & UP == 0) {
+        if flags & UP == 0 {
             return Err(CaptureError::Other("That device is not up".into()));
         }
         // SAFETY: the structures are of the kinds that these calls expect, and are passed with their sizes
