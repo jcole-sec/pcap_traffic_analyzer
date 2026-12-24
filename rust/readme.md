@@ -60,6 +60,7 @@ Different:
 - On Windows, `--list-interfaces` shows the device names with their descriptions, such as `\Device\NPF_{...}  (Intel(R) Ethernet Connection)`. `-i` takes either of the two, not the short names such as `Wi-Fi` that the Python build shows.
 - Long messages are not wrapped to the window width, so a path stays in one piece.
 - Fewer kinds of tunnels are opened than Scapy knows. Read are Ethernet, VLAN tags, Linux cooked captures, loopback and raw IP captures, IPv4 and IPv6 inside each other, and GRE.
+- In pcapng files, a time offset of the interface (`if_tsoffset`) is added to the times. Scapy leaves it out. Few programs write one.
 - `3fff::/20`, which is reserved for documentation, does not count as public. Python versions before 3.13 count it.
 
 ## Tests

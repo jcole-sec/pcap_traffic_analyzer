@@ -111,7 +111,18 @@ fn same_file(one: &str, other: &str) -> bool {
     }
     // Of a new file, the directory can still be reached by another path
     let full = |path: &str| {
-        let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+        let given = std::path::absolute(path).unwrap_or_else(|_| path.into());
+        // Without the "." and ".." parts, which Windows removes by itself
+        let mut path = std::path::PathBuf::new();
+        for part in given.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    path.pop();
+                }
+                part => path.push(part),
+            }
+        }
         let directory = path.parent().and_then(|parent| std::fs::canonicalize(parent).ok());
         match (directory, path.file_name()) {
             (Some(directory), Some(name)) => directory.join(name),
@@ -376,7 +387,9 @@ fn run() -> u8 {
     if let Some(interface) = &arguments.interface {
         return capture_live(&arguments, interface, saved);
     }
-    let directory = arguments.directory.clone().unwrap_or_else(|| ".".into());
+    // The full path of the current directory by default, which then is in the names of the sources
+    let current = || std::env::current_dir().map_or(".".into(), |directory| directory.to_string_lossy().into_owned());
+    let directory = arguments.directory.clone().unwrap_or_else(current);
     let pcaps = get_pcaps(Path::new(&directory));
     if pcaps.is_empty() {
         console::print(&format!("[*] No PCAPs found in {}", console::printable(&directory)));
@@ -436,6 +449,7 @@ mod tests {
             &path("a.json"),
             &directory.path().join("inner").join("..").join("a.json").to_string_lossy()
         ));
+        assert!(same_file(&path("a.json"), &directory.path().join(".").join("a.json").to_string_lossy()));
         assert!(!same_file(&path("a.json"), &path("b.json")));
         std::fs::write(path("a.json"), "").unwrap();
         std::fs::write(path("b.json"), "").unwrap();

@@ -22,6 +22,8 @@ struct Interface {
     link_type: u32,
     /// Timestamp units per second
     resolution: u64,
+    /// Seconds to add to each timestamp
+    offset: i64,
 }
 
 enum Format {
@@ -196,7 +198,8 @@ impl Reader {
             match kind {
                 1 if body >= 8 => {
                     let link_type = u32::from(u16_at(&self.buffer, 0, big_endian));
-                    interfaces.push(Interface { link_type, resolution: resolution(&self.buffer[8..body], big_endian) });
+                    let (resolution, offset) = time_options(&self.buffer[8..body], big_endian);
+                    interfaces.push(Interface { link_type, resolution, offset });
                 }
                 // Enhanced packet, and its predecessor with the same start
                 2 | 6 if body >= 20 => {
@@ -212,7 +215,9 @@ impl Reader {
                     let Some(interface) = interfaces.get(interface) else {
                         continue;
                     };
-                    let time = (u128::from(units) * 1_000_000_000 / u128::from(interface.resolution)) as u64;
+                    let time = i128::from(units) * 1_000_000_000 / i128::from(interface.resolution)
+                        + i128::from(interface.offset) * 1_000_000_000;
+                    let time = u64::try_from(time.max(0)).unwrap_or(u64::MAX);
                     let link_type = interface.link_type;
                     let data = &self.buffer[20..20 + saved];
                     return Ok(Some(Record {
@@ -236,8 +241,10 @@ impl Reader {
     }
 }
 
-/// Returns the timestamp units per second from the options of an interface block. Microseconds if not given.
-fn resolution(mut options: &[u8], big_endian: bool) -> u64 {
+/// Returns the timestamp units per second and the seconds to add to each timestamp, from the options of an
+/// interface block. Microseconds and nothing to add if not given.
+fn time_options(mut options: &[u8], big_endian: bool) -> (u64, i64) {
+    let (mut resolution, mut offset) = (1_000_000, 0);
     while options.len() >= 4 {
         let code = u16_at(options, 0, big_endian);
         let size = usize::from(u16_at(options, 2, big_endian));
@@ -251,11 +258,14 @@ fn resolution(mut options: &[u8], big_endian: bool) -> u64 {
             } else {
                 10u64.checked_pow(u32::from(value))
             };
-            return units.filter(|&units| units > 0).unwrap_or(1_000_000);
+            resolution = units.filter(|&units| units > 0).unwrap_or(1_000_000);
+        } else if code == 14 && size == 8 {
+            let bytes: [u8; 8] = options[4..12].try_into().unwrap();
+            offset = if big_endian { i64::from_be_bytes(bytes) } else { i64::from_le_bytes(bytes) };
         }
         options = options.get((4 + size + 3) & !3..).unwrap_or_default();
     }
-    1_000_000
+    (resolution, offset)
 }
 
 #[cfg(test)]
@@ -340,6 +350,25 @@ pub mod tests {
             records,
             [(1, 1_700_000_000_500_000_000, 103, vec![1, 2, 3]), (1, 1_700_000_000_500_000_001, 104, vec![4, 5, 6, 7])]
         );
+    }
+
+    #[test]
+    fn pcapng_time_options_are_used() {
+        // Milliseconds, and an hour to add
+        let mut options = vec![9, 0, 1, 0, 3, 0, 0, 0, 14, 0, 8, 0];
+        options.extend(3600i64.to_le_bytes());
+        assert_eq!(time_options(&options, false), (1000, 3600));
+        assert_eq!(time_options(&[0, 9, 0, 1, 0x8a, 0, 0, 0], true), (1024, 0));
+        assert_eq!(time_options(&[], false), (1_000_000, 0));
+        assert_eq!(time_options(&[9, 0, 1, 0, 200, 0, 0, 0], false), (1_000_000, 0)); // more than fits
+        let mut file =
+            block(0x0a0d0d0a, &[0x4d, 0x3c, 0x2b, 0x1a, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        let mut interface = vec![1, 0, 0, 0, 0, 0, 0, 0];
+        interface.extend(options);
+        file.extend(block(1, &interface));
+        file.extend(block(6, &[0, 0, 0, 0, 0, 0, 0, 0, 0xdc, 5, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 7]));
+        // 1500 milliseconds, and the hour
+        assert_eq!(read_all(file).unwrap(), [(1, 3_601_500_000_000, 1, vec![7])]);
     }
 
     #[test]

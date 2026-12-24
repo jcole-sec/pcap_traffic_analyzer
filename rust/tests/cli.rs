@@ -87,6 +87,18 @@ fn shows_and_saves_the_public_ips_of_each_pcap() {
 }
 
 #[test]
+fn the_current_directory_is_read_by_default() {
+    let directory = sample_directory();
+    let output = directory.path().join("out.json");
+    let result = analyzer().args(["--no-lookup", "-o", "out.json"]).current_dir(directory.path()).output().unwrap();
+    assert!(result.status.success());
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
+    // With the full path, as the Python build names the sources
+    let source = Path::new(saved[0]["source"].as_str().unwrap());
+    assert!(source.is_absolute() && source.ends_with("first.pcap"), "{source:?}");
+}
+
+#[test]
 fn only_the_busiest_ips_are_shown() {
     let directory = sample_directory();
     let output = directory.path().join("out.csv");
