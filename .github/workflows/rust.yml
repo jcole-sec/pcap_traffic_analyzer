@@ -1,0 +1,99 @@
+name: Rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Cancel superseded runs on pull requests, but always finish runs on main
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: rust
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false # so that one failure does not hide the results of the others
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Clippy and rustfmt
+        run: rustup component add clippy rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      # Style warnings are reported but do not fail the job, so that a new Rust version cannot break it
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets
+
+      - name: Run tests
+        run: cargo test --locked
+
+      # Live capture loads libpcap when it starts
+      - name: Install libpcap
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends libpcap0.8
+
+      # In its own network namespace, so the capture sees only the test's packets
+      - name: Test a real capture
+        if: runner.os == 'Linux'
+        run: sudo unshare -n env "PATH=$PATH" "HOME=$HOME" cargo test --locked --test cli -- --ignored
+
+  same-results:
+    name: Same results as the Python build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+          cache: pip
+
+      - name: Install the Python packages
+        working-directory: .
+        run: pip install -r requirements.txt
+
+      - name: Build
+        run: cargo build --locked --release
+
+      # Without lookups, so that nothing is sent and the results do not depend on the services
+      - name: Analyze the samples with both builds
+        working-directory: .
+        run: |
+          for format in json csv; do
+            python pcap_analyzer.py -d samples --no-lookup -o "python.$format"
+            rust/target/release/pcap_analyzer -d samples --no-lookup -o "rust.$format"
+          done
+
+      - name: Compare the saved results
+        working-directory: .
+        run: |
+          cmp python.json rust.json
+          cmp python.csv rust.csv
+          echo "Both builds saved the same $(grep -c '"ip"' rust.json) results."
