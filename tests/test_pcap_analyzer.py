@@ -1242,10 +1242,11 @@ class RepositoryTest(unittest.TestCase):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         checked = []
         for folder, folders, files in os.walk(root):
-            folders[:] = [name for name in folders if name not in ('.git', 'samples', 'assets', '__pycache__')
+            folders[:] = [name for name in folders if name not in ('.git', 'samples', 'assets', '__pycache__', 'target')
                           and not name.endswith('_cache') and 'venv' not in name]
             for name in files:
-                if name.lower().endswith(('.py', '.md', '.txt', '.yml', '.yaml', '.toml', '.cfg', '.gitignore')):
+                if name.lower().endswith(('.py', '.md', '.txt', '.yml', '.yaml', '.toml', '.cfg', '.gitignore',
+                                          '.rs', '.lock')):
                     path = os.path.join(folder, name)
                     with open(path, encoding='utf-8') as file:
                         lines = file.read().splitlines()
@@ -1254,6 +1255,7 @@ class RepositoryTest(unittest.TestCase):
                     self.assertEqual(found, [], os.path.relpath(path, root))
                     checked.append(name)
         self.assertIn('pcap_analyzer.py', checked)
+        self.assertIn('main.rs', checked)
         self.assertIn('readme.md', [name.lower() for name in checked])
 
 

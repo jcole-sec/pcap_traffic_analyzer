@@ -80,6 +80,8 @@ pip3 install -r requirements.txt
 
 Requires Python 3.10 or later. The tests run on Linux, Windows and macOS, each with Python 3.10 and 3.14.
 
+There is also a [build in Rust](rust/readme.md) with the same options and the same saved files. It is one program file without Python and reads captures much faster. It is new, and not part of the releases yet.
+
 Instead of cloning the repository, you can download `pcap_analyzer.py` and `requirements.txt` from the [latest release](https://github.com/jcole-sec/pcap_traffic_analyzer/releases/latest). Each release also has a `SHA256SUMS` file to check the downloads with:
 
 ```
