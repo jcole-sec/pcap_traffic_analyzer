@@ -81,7 +81,12 @@ pub fn parse(link_type: u32, data: &[u8]) -> Packet<'_> {
         }
         LINK_NULL | LINK_LOOP if data.len() >= 4 => {
             let bytes = [data[0], data[1], data[2], data[3]];
-            let family = if link_type == LINK_NULL { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) };
+            // Written in the byte order of the capturing computer for one kind, and always high byte first for
+            // the other. The numbers are small, so the wrong order shows as a number that is too large.
+            let family = match u32::from_be_bytes(bytes) {
+                family if link_type == LINK_NULL && family > 0xffff => family.swap_bytes(),
+                family => family,
+            };
             rest = &data[4..];
             match family {
                 0 | 2 => Next::Ipv4,
@@ -459,11 +464,14 @@ mod tests {
             (LINK_ETHERNET, ethernet(0x8100, &tagged)),
             (LINK_LINUX_SLL, cooked),
             (LINK_NULL, loopback),
+            (LINK_NULL, [&[0, 0, 0, 2], &inner[..]].concat()), // from a computer with the other byte order
+            (LINK_LOOP, [&[0, 0, 0, 2], &inner[..]].concat()),
             (LINK_RAW, inner.clone()),
             (LINK_IPV4, inner.clone()),
         ] {
             assert_eq!(parse(link_type, &data).udp, Some((1, 2)), "link type {link_type}");
         }
+        assert!(parse(LINK_LOOP, &[&[2, 0, 0, 0], &inner[..]].concat()).ipv4.is_none());
         assert!(parse(9999, &inner).ipv4.is_none());
     }
 
