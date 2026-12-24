@@ -59,7 +59,6 @@ struct Pcap {
     set_timeout: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
     set_immediate_mode: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
     activate: unsafe extern "C" fn(*mut c_void) -> c_int,
-    open_dead: unsafe extern "C" fn(c_int, c_int) -> *mut c_void,
     datalink: unsafe extern "C" fn(*mut c_void) -> c_int,
     compile: unsafe extern "C" fn(*mut c_void, *mut Filter, *const c_char, c_int, u32) -> c_int,
     setfilter: unsafe extern "C" fn(*mut c_void, *mut Filter) -> c_int,
@@ -123,7 +122,6 @@ fn pcap() -> Result<&'static Pcap, CaptureError> {
                 set_timeout: *library.get(b"pcap_set_timeout\0").ok()?,
                 set_immediate_mode: library.get(b"pcap_set_immediate_mode\0").ok().map(|function| *function),
                 activate: *library.get(b"pcap_activate\0").ok()?,
-                open_dead: *library.get(b"pcap_open_dead\0").ok()?,
                 datalink: *library.get(b"pcap_datalink\0").ok()?,
                 compile: *library.get(b"pcap_compile\0").ok()?,
                 setfilter: *library.get(b"pcap_setfilter\0").ok()?,
@@ -195,8 +193,8 @@ impl Handle {
         unsafe { text((self.pcap.geterr)(self.pointer)) }
     }
 
-    /// Checks the filter, and uses it if asked to
-    fn filter(&self, expression: &str, apply: bool) -> Result<(), CaptureError> {
+    /// Checks the filter for the link type of the interface, and uses it
+    fn filter(&self, expression: &str) -> Result<(), CaptureError> {
         let Ok(expression) = CString::new(expression) else {
             return Err(CaptureError::BadFilter("it contains a 0 byte".into()));
         };
@@ -206,7 +204,7 @@ impl Handle {
             if (self.pcap.compile)(self.pointer, &mut filter, expression.as_ptr(), 1, NETMASK_UNKNOWN) != 0 {
                 return Err(CaptureError::BadFilter(self.problem()));
             }
-            let result = if apply { (self.pcap.setfilter)(self.pointer, &mut filter) } else { 0 };
+            let result = (self.pcap.setfilter)(self.pointer, &mut filter);
             (self.pcap.freecode)(&mut filter);
             if result != 0 {
                 return Err(CaptureError::BadFilter(self.problem()));
@@ -214,18 +212,6 @@ impl Handle {
         }
         Ok(())
     }
-}
-
-/// Returns a mistake in the capture filter, if it has one. Checked without an interface, so that it is found
-/// before the capture starts and without the rights that capturing needs.
-pub fn check_filter(expression: &str) -> Result<(), CaptureError> {
-    let pcap = pcap()?;
-    // SAFETY: a handle for Ethernet that captures nothing
-    let pointer = unsafe { (pcap.open_dead)(crate::packet::LINK_ETHERNET as c_int, SNAPSHOT) };
-    if pointer.is_null() {
-        return Ok(()); // the capture itself reports the problem
-    }
-    Handle { pcap, pointer }.filter(expression, false)
 }
 
 /// A capture that runs in the background
@@ -252,9 +238,6 @@ pub fn start(
         })
         .map(|(name, _)| name.clone())
         .ok_or(CaptureError::UnknownInterface)?;
-    if let Some(filter) = filter {
-        check_filter(filter)?;
-    }
     let device = CString::new(name).map_err(|_| CaptureError::UnknownInterface)?;
     let mut problem = [0 as c_char; ERROR_BUFFER];
     // SAFETY: the name ends with a 0 byte and the buffer has the size that libpcap expects
@@ -287,8 +270,10 @@ pub fn start(
             _ => CaptureError::Other(message),
         });
     }
+    // Checked on the open interface, since some filters are only valid for its kind of network, and before
+    // any packet is read, so that a mistake is reported at once
     if let Some(filter) = filter {
-        handle.filter(filter, true)?;
+        handle.filter(filter)?;
     }
     // SAFETY: the handle is active
     let link_type = unsafe { (pcap.datalink)(pointer) } as u32;
