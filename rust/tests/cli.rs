@@ -283,6 +283,8 @@ fn real_capture_from_an_interface() {
     assert_eq!(results[0]["ports"], serde_json::json!(["53/udp"]));
     assert_eq!(results[0]["source"], "live capture on pcaptest1, filter: udp port 53");
 
+    // The filter is checked on the opened interface, and a network of its own starts with this one down
+    assert!(Command::new("ip").args(["link", "set", "lo", "up"]).status().unwrap().success());
     let (code, shown) = run(&["-i", "lo", "--filter", "tcp prot 443", "--no-lookup"]);
     assert_eq!(code, 2, "{shown}");
     assert!(shown.contains("The capture filter cannot be used:"), "{shown}");
