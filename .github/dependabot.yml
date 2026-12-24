@@ -1,4 +1,4 @@
-# Proposes updates of the Python packages and of the actions the workflows use.
+# Proposes updates of the Python packages, the Rust crates and the actions the workflows use.
 # Each proposal is a pull request, on which the tests run. Security fixes come when
 # they are published, whatever the schedule.
 version: 2
@@ -9,6 +9,14 @@ updates:
       interval: monthly
     groups:
       python-packages:
+        patterns: ['*']
+
+  - package-ecosystem: cargo
+    directory: /rust
+    schedule:
+      interval: monthly
+    groups:
+      rust-crates:
         patterns: ['*']
 
   - package-ecosystem: github-actions
