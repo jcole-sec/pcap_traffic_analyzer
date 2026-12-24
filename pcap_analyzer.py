@@ -39,7 +39,7 @@ from scapy.layers.inet import IP, TCP, UDP
 from scapy.layers.inet6 import IPv6
 from scapy.utils import PcapReader
 
-__version__ = '1.2.0'   # the release workflow reads and changes this line
+__version__ = '1.3.0'   # the release workflow reads and changes this line
 
 RIPE_URL = 'https://stat.ripe.net/data/whois/data.json'
 THREATFOX_URL = 'https://threatfox-api.abuse.ch/api/v1/'
