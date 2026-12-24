@@ -952,7 +952,7 @@ def show_table(title, source, traffic, args, enricher):
     console.print()
     console.print(build_table(title, rows, enricher.unused_fields()))
     if left_out:
-        console.print(f'\\[*] Left out because of --top: {left_out} public IPs with fewer packets')
+        console.print(f'\\[*] Left out because of --top: {left_out} other public IPs')
     return [export_row(source, row) for row in rows]
 
 
