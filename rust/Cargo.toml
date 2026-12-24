@@ -1,0 +1,30 @@
+[package]
+name = "pcap_analyzer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Extract the public IP addresses from pcap files or live traffic and show what is known about them"
+repository = "https://github.com/jcole-sec/pcap_traffic_analyzer"
+publish = false
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+csv = "1.3"
+ctrlc = "3.4"
+flate2 = "1.0"
+httpdate = "1.0"
+libloading = "0.8"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3"
+terminal_size = "0.4"
+unicode-width = "0.2"
+ureq = { version = "2.12", features = ["json"] }
+
+[target.'cfg(windows)'.dependencies]
+enable-ansi-support = "0.2"
+
+[profile.release]
+lto = true
+strip = true
