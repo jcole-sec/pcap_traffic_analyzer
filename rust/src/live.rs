@@ -1,5 +1,6 @@
 //! Captures live traffic with libpcap, or Npcap on Windows, which is loaded when it is needed. So the program
-//! also starts on computers without it, where it can still read pcap files.
+//! also starts on computers without it, where it can still read pcap files. Without it, Linux and Windows
+//! capture with what they have built in, see sockets.rs.
 
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use libloading::Library;
 
+use crate::sockets;
 use crate::traffic::Traffic;
 
 const ERROR_BUFFER: usize = 256; // PCAP_ERRBUF_SIZE
@@ -77,6 +79,8 @@ pub enum CaptureError {
     UnknownInterface,
     /// The capture filter cannot be used. The text says why.
     BadFilter(String),
+    /// Capture filters are compiled by libpcap, which is not there
+    FilterNeedsLibrary,
     /// Capturing needs more rights
     NoPermission(String),
     Other(String),
@@ -104,6 +108,15 @@ fn load_library() -> Option<Library> {
     };
     // SAFETY: as above, for libpcap
     names.iter().find_map(|name| unsafe { Library::new(name) }.ok())
+}
+
+/// The name of a setting that makes the capture use what the system has built in, also where libpcap is installed
+pub const CAPTURE_SETTING: &str = "PCAP_ANALYZER_CAPTURE";
+
+/// Whether captures use what the system has built in: libpcap is not there, or the setting asks for it
+pub fn built_in() -> bool {
+    let asked = std::env::var(CAPTURE_SETTING).is_ok_and(|value| value.eq_ignore_ascii_case("built-in"));
+    sockets::AVAILABLE && (asked || pcap().is_err())
 }
 
 fn pcap() -> Result<&'static Pcap, CaptureError> {
@@ -151,6 +164,9 @@ unsafe fn text(pointer: *const c_char) -> String {
 
 /// Returns the name and description of each interface that can be captured from
 pub fn interfaces() -> Result<Vec<(String, String)>, CaptureError> {
+    if built_in() {
+        return sockets::interfaces();
+    }
     let pcap = pcap()?;
     let mut first = std::ptr::null_mut();
     let mut problem = [0 as c_char; ERROR_BUFFER];
@@ -227,6 +243,9 @@ pub fn start(
     count: Option<u64>,
     filter: Option<&str>,
 ) -> Result<Capture, CaptureError> {
+    if built_in() {
+        return start_built_in(interface, traffic, count, filter);
+    }
     let pcap = pcap()?;
     // The name, or on Windows also the description, since the names there are long numbers
     let known = interfaces()?;
@@ -306,6 +325,35 @@ pub fn start(
                     time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos() as u64);
                 }
                 let wire_size = u64::from(if header.wire_size == 0 { header.saved_size } else { header.wire_size });
+                let mut traffic = traffic.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                traffic.add(link_type, data, wire_size, time);
+                seen += 1;
+            }
+        }
+        Ok(())
+    });
+    Ok(Capture { stop, thread: Some(thread) })
+}
+
+/// Captures with what the system has built in
+fn start_built_in(
+    interface: &str,
+    traffic: Arc<Mutex<Traffic>>,
+    count: Option<u64>,
+    filter: Option<&str>,
+) -> Result<Capture, CaptureError> {
+    if filter.is_some() {
+        return Err(CaptureError::FilterNeedsLibrary);
+    }
+    let mut source = sockets::open(interface)?;
+    let link_type = source.link_type;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let mut seen = 0;
+        while !stopped.load(Ordering::SeqCst) && count.is_none_or(|count| seen < count) {
+            if let Some((data, wire_size)) = source.next()? {
+                let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos() as u64);
                 let mut traffic = traffic.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 traffic.add(link_type, data, wire_size, time);
                 seen += 1;

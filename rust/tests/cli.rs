@@ -228,7 +228,8 @@ fn unknown_interfaces_and_bad_filters_are_reported() {
 
 /// Captures real packets from a virtual network cable made for the test. Run as root on Linux, in a network
 /// of its own: sudo unshare -n cargo test --test cli -- --ignored
-fn real_capture(packets: &[(&str, usize)], options: &[&str]) -> Value {
+#[cfg(target_os = "linux")]
+fn real_capture(capture: &str, packets: &[(&str, usize)], options: &[&str]) -> Value {
     let ip = |arguments: &str| {
         let status = Command::new("ip").args(arguments.split(' ')).status().unwrap();
         assert!(status.success(), "ip {arguments}");
@@ -244,6 +245,7 @@ fn real_capture(packets: &[(&str, usize)], options: &[&str]) -> Value {
     let directory = tempfile::tempdir().unwrap();
     let output = directory.path().join("out.json");
     let mut process = analyzer()
+        .env("PCAP_ANALYZER_CAPTURE", capture)
         .args(["-i", "pcaptest1", "--no-lookup", "-o", text(&output)])
         .args(options)
         .stdout(Stdio::piped())
@@ -264,28 +266,101 @@ fn real_capture(packets: &[(&str, usize)], options: &[&str]) -> Value {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 #[ignore = "needs root and a network of its own"]
 fn real_capture_from_an_interface() {
-    let results = real_capture(&[("192.0.43.8:53", 3)], &["--duration", "4"]);
-    assert_eq!(results.as_array().unwrap().len(), 1, "{results}");
-    let result = &results[0];
-    assert_eq!(result["ip"], "192.0.43.8");
-    assert_eq!((&result["packets_from"], &result["packets_to"]), (&Value::from(0), &Value::from(3)));
-    assert_eq!(result["bytes_to"], 3 * 52);
-    assert_eq!(result["ports"], serde_json::json!(["53/udp"]));
-    assert_eq!(&result["first_seen"].as_str().unwrap()[..2], "20");
-    assert_eq!(result["source"], "live capture on pcaptest1");
+    // With libpcap, and with the packet socket that is used on computers without it
+    for capture in ["libpcap", "built-in"] {
+        let results = real_capture(capture, &[("192.0.43.8:53", 3)], &["--duration", "4"]);
+        assert_eq!(results.as_array().unwrap().len(), 1, "{capture}: {results}");
+        let result = &results[0];
+        assert_eq!(result["ip"], "192.0.43.8");
+        assert_eq!((&result["packets_from"], &result["packets_to"]), (&Value::from(0), &Value::from(3)), "{capture}");
+        assert_eq!(result["bytes_to"], 3 * 52, "{capture}");
+        assert_eq!(result["ports"], serde_json::json!(["53/udp"]));
+        assert_eq!(&result["first_seen"].as_str().unwrap()[..2], "20");
+        assert_eq!(result["source"], "live capture on pcaptest1");
+    }
 
     // Stops after the two matching packets. The duration only ends the test if the filter lets nothing through.
     let options = ["--filter", "udp port 53", "--count", "2", "--duration", "20"];
-    let results = real_capture(&[("192.0.43.8:123", 3), ("192.0.43.8:53", 2), ("192.0.43.8:80", 1)], &options);
+    let packets = [("192.0.43.8:123", 3), ("192.0.43.8:53", 2), ("192.0.43.8:80", 1)];
+    let results = real_capture("libpcap", &packets, &options);
     assert_eq!(results[0]["packets_to"], 2);
     assert_eq!(results[0]["ports"], serde_json::json!(["53/udp"]));
     assert_eq!(results[0]["source"], "live capture on pcaptest1, filter: udp port 53");
+    let results = real_capture("built-in", &[("192.0.43.8:53", 5)], &["--count", "2", "--duration", "20"]);
+    assert_eq!(results[0]["packets_to"], 2);
 
     // The filter is checked on the opened interface, and a network of its own starts with this one down
-    assert!(Command::new("ip").args(["link", "set", "lo", "up"]).status().unwrap().success());
+    let lo = |state: &str| assert!(Command::new("ip").args(["link", "set", "lo", state]).status().unwrap().success());
+    let built_in = |options: &[&str]| {
+        let output = analyzer().env("PCAP_ANALYZER_CAPTURE", "built-in").args(options).output().unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+        (output.status.code().unwrap(), shown)
+    };
+    let (code, shown) = built_in(&["-i", "lo", "--duration", "1", "--no-lookup"]);
+    assert_eq!(code, 1, "{shown}");
+    assert!(shown.contains("That device is not up"), "{shown}");
+    lo("up");
     let (code, shown) = run(&["-i", "lo", "--filter", "tcp prot 443", "--no-lookup"]);
     assert_eq!(code, 2, "{shown}");
     assert!(shown.contains("The capture filter cannot be used:"), "{shown}");
+
+    // Without libpcap there are no filters, and the interfaces are still found
+    let (code, shown) = built_in(&["-i", "lo", "--filter", "tcp port 443", "--no-lookup"]);
+    assert_eq!(code, 2, "{shown}");
+    assert!(shown.contains("filters need libpcap"), "{shown}");
+    let (code, shown) = built_in(&["--list-interfaces"]);
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.lines().any(|line| line == "lo"), "{shown}");
+    let (code, shown) = built_in(&["-i", "no-such-interface-0", "--no-lookup"]);
+    assert_eq!(code, 2, "{shown}");
+    assert!(shown.contains("Unknown network interface"), "{shown}");
+}
+
+/// Captures real packets with Windows raw sockets, which are used on computers without Npcap. Run from a
+/// terminal opened as administrator: cargo test --test cli -- --ignored
+#[test]
+#[cfg(windows)]
+#[ignore = "needs administrator rights, and sends three small packets to an address that IANA reserved"]
+fn real_capture_with_raw_sockets() {
+    // The address of the interface that leads to the internet, which also selects it
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket.connect("192.0.43.8:9").unwrap();
+    let interface = socket.local_addr().unwrap().ip().to_string();
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("out.json");
+    let mut process = analyzer()
+        .env("PCAP_ANALYZER_CAPTURE", "built-in")
+        .args(["-i", &interface, "--duration", "5", "--no-lookup", "-o", text(&output)])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(process.stdout.take().unwrap()).lines();
+    let mut start = Vec::new();
+    for line in lines.by_ref() {
+        start.push(line.unwrap());
+        if start.last().unwrap().contains("Capturing on") {
+            break;
+        }
+    }
+    assert!(start.iter().any(|line| line.contains("Windows raw sockets are used")), "{start:#?}");
+    for _ in 0..3 {
+        socket.send(b"0123456789").unwrap();
+    }
+    let rest: Vec<String> = lines.map(Result::unwrap).collect();
+    assert!(process.wait().unwrap().success(), "{rest:#?}");
+    let results: Value = serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
+    let result = results.as_array().unwrap().iter().find(|result| result["ip"] == "192.0.43.8");
+    let result = result.unwrap_or_else(|| panic!("the packets were not seen: {results}"));
+    assert_eq!(result["packets_to"], 3, "{result}");
+    assert_eq!(result["bytes_to"], 3 * 38, "{result}"); // the IP packet, without an Ethernet header
+    assert_eq!(result["ports"], serde_json::json!(["9/udp"]));
+
+    let options = ["-i", &interface, "--filter", "tcp", "--no-lookup"];
+    let output = analyzer().env("PCAP_ANALYZER_CAPTURE", "built-in").args(options).output().unwrap();
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{shown}");
+    assert!(shown.contains("filters need Npcap"), "{shown}");
 }

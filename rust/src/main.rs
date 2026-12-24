@@ -9,6 +9,7 @@ mod live;
 mod lookup;
 mod netclass;
 mod packet;
+mod sockets;
 mod table;
 mod traffic;
 
@@ -287,7 +288,9 @@ fn explain_capture_error(target: &str, error: &CaptureError) {
             console::print("    Capturing needs administrator or root rights, for example with sudo.");
         }
         CaptureError::Other(message) => console::error(&format!("Could not capture on {target}: {message}")),
-        CaptureError::UnknownInterface | CaptureError::BadFilter(_) => unreachable!("reported before the capture"),
+        CaptureError::UnknownInterface | CaptureError::BadFilter(_) | CaptureError::FilterNeedsLibrary => {
+            unreachable!("reported before the capture")
+        }
     }
 }
 
@@ -306,6 +309,11 @@ fn capture_live(arguments: &Arguments, interface: &str, saved: Option<SavedLooku
             console::print("    Filters use the tcpdump syntax, for example \"tcp port 443\" or \"not port 22\".");
             return 2;
         }
+        Err(CaptureError::FilterNeedsLibrary) => {
+            let library = if cfg!(windows) { "Npcap, from https://npcap.com/" } else { "libpcap" };
+            console::error(&format!("The capture filter cannot be used: filters need {library}"));
+            return 2;
+        }
         Err(error) => {
             explain_capture_error(interface, &error);
             return 1;
@@ -314,6 +322,14 @@ fn capture_live(arguments: &Arguments, interface: &str, saved: Option<SavedLooku
     let enricher = make_enricher(arguments, saved);
     let filter = arguments.filter.as_ref().map_or(String::new(), |filter| format!(", filter: {filter}"));
     let source = format!("live capture on {interface}{filter}");
+    if live::built_in() {
+        console::print(if cfg!(windows) {
+            "[*] Npcap was not found, so Windows raw sockets are used. They see IP packets only, count sizes without \
+             the Ethernet header, and can miss traffic."
+        } else {
+            "[*] libpcap is not used. Packets are read with a Linux packet socket."
+        });
+    }
     console::print(&format!("[*] Capturing on {}. Press Ctrl+C to stop.\n", console::printable(interface)));
 
     static INTERRUPTED: AtomicBool = AtomicBool::new(false);

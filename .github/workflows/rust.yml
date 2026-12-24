@@ -59,6 +59,11 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo unshare -n env "PATH=$PATH" "HOME=$HOME" cargo test --locked --test cli -- --ignored
 
+      # The runner has no Npcap and runs as administrator, which is what the raw sockets are for
+      - name: Test a real capture with raw sockets
+        if: runner.os == 'Windows'
+        run: cargo test --locked --test cli -- --ignored
+
   same-results:
     name: Same results as the Python build
     runs-on: ubuntu-latest
