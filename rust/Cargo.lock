@@ -520,6 +520,7 @@ dependencies = [
  "enable-ansi-support",
  "flate2",
  "httpdate",
+ "libc",
  "libloading",
  "regex",
  "serde",
@@ -528,6 +529,7 @@ dependencies = [
  "terminal_size",
  "unicode-width",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

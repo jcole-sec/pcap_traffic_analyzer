@@ -1,5 +1,6 @@
 //! Captures live traffic with libpcap, or Npcap on Windows, which is loaded when it is needed. So the program
-//! also starts on computers without it, where it can still read pcap files.
+//! also starts on computers without it, where it can still read pcap files. Without it, Linux and Windows
+//! capture with what they have built in, see sockets.rs.
 
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use libloading::Library;
 
+use crate::sockets;
 use crate::traffic::Traffic;
 
 const ERROR_BUFFER: usize = 256; // PCAP_ERRBUF_SIZE
@@ -66,6 +68,8 @@ struct Pcap {
     next_ex: unsafe extern "C" fn(*mut c_void, *mut *mut PacketHeader, *mut *const u8) -> c_int,
     geterr: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     statustostr: unsafe extern "C" fn(c_int) -> *const c_char,
+    setnonblock: Option<unsafe extern "C" fn(*mut c_void, c_int, *mut c_char) -> c_int>,
+    get_selectable_fd: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
     close: unsafe extern "C" fn(*mut c_void),
 }
 
@@ -77,6 +81,8 @@ pub enum CaptureError {
     UnknownInterface,
     /// The capture filter cannot be used. The text says why.
     BadFilter(String),
+    /// Capture filters are compiled by libpcap, which is not there
+    FilterNeedsLibrary,
     /// Capturing needs more rights
     NoPermission(String),
     Other(String),
@@ -106,6 +112,15 @@ fn load_library() -> Option<Library> {
     names.iter().find_map(|name| unsafe { Library::new(name) }.ok())
 }
 
+/// The name of a setting that makes the capture use what the system has built in, also where libpcap is installed
+pub const CAPTURE_SETTING: &str = "PCAP_ANALYZER_CAPTURE";
+
+/// Whether captures use what the system has built in: libpcap is not there, or the setting asks for it
+pub fn built_in() -> bool {
+    let asked = std::env::var(CAPTURE_SETTING).is_ok_and(|value| value.eq_ignore_ascii_case("built-in"));
+    sockets::AVAILABLE && (asked || pcap().is_err())
+}
+
 fn pcap() -> Result<&'static Pcap, CaptureError> {
     static PCAP: std::sync::OnceLock<Option<Pcap>> = std::sync::OnceLock::new();
     PCAP.get_or_init(|| {
@@ -129,6 +144,8 @@ fn pcap() -> Result<&'static Pcap, CaptureError> {
                 next_ex: *library.get(b"pcap_next_ex\0").ok()?,
                 geterr: *library.get(b"pcap_geterr\0").ok()?,
                 statustostr: *library.get(b"pcap_statustostr\0").ok()?,
+                setnonblock: library.get(b"pcap_setnonblock\0").ok().map(|function| *function),
+                get_selectable_fd: library.get(b"pcap_get_selectable_fd\0").ok().map(|function| *function),
                 close: *library.get(b"pcap_close\0").ok()?,
             })
         }
@@ -151,6 +168,9 @@ unsafe fn text(pointer: *const c_char) -> String {
 
 /// Returns the name and description of each interface that can be captured from
 pub fn interfaces() -> Result<Vec<(String, String)>, CaptureError> {
+    if built_in() {
+        return sockets::interfaces();
+    }
     let pcap = pcap()?;
     let mut first = std::ptr::null_mut();
     let mut problem = [0 as c_char; ERROR_BUFFER];
@@ -188,6 +208,26 @@ impl Drop for Handle {
 }
 
 impl Handle {
+    /// Makes reads return at once, and returns what to wait on for the next packet. A read of libpcap does not
+    /// always end by itself while an interface is silent, and then a stop would not be noticed.
+    #[cfg(unix)]
+    fn wait_handle(&self) -> Option<c_int> {
+        let (setnonblock, get_selectable_fd) = (self.pcap.setnonblock?, self.pcap.get_selectable_fd?);
+        let mut problem = [0 as c_char; ERROR_BUFFER];
+        // SAFETY: the handle is active and the buffer has the size that libpcap expects
+        unsafe {
+            let descriptor = get_selectable_fd(self.pointer);
+            (descriptor >= 0 && setnonblock(self.pointer, 1, problem.as_mut_ptr()) == 0).then_some(descriptor)
+        }
+    }
+
+    /// On Windows the reads of Npcap end after the timeout
+    #[cfg(not(unix))]
+    fn wait_handle(&self) -> Option<c_int> {
+        let _ = (self.pcap.setnonblock, self.pcap.get_selectable_fd);
+        None
+    }
+
     fn problem(&self) -> String {
         // SAFETY: the handle is open, and libpcap returns text that ends with a 0 byte
         unsafe { text((self.pcap.geterr)(self.pointer)) }
@@ -214,6 +254,18 @@ impl Handle {
     }
 }
 
+/// Waits a short time for a packet, where reads do not wait by themselves
+fn wait_for_packet(wait_handle: Option<c_int>) {
+    #[cfg(unix)]
+    if let Some(descriptor) = wait_handle {
+        let mut waiting = libc::pollfd { fd: descriptor, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one entry is passed, as the count says
+        unsafe { libc::poll(&mut waiting, 1, READ_TIMEOUT) };
+    }
+    #[cfg(not(unix))]
+    let _ = wait_handle;
+}
+
 /// A capture that runs in the background
 pub struct Capture {
     stop: Arc<AtomicBool>,
@@ -227,6 +279,9 @@ pub fn start(
     count: Option<u64>,
     filter: Option<&str>,
 ) -> Result<Capture, CaptureError> {
+    if built_in() {
+        return start_built_in(interface, traffic, count, filter);
+    }
     let pcap = pcap()?;
     // The name, or on Windows also the description, since the names there are long numbers
     let known = interfaces()?;
@@ -277,6 +332,7 @@ pub fn start(
     }
     // SAFETY: the handle is active
     let link_type = unsafe { (pcap.datalink)(pointer) } as u32;
+    let wait_handle = handle.wait_handle();
 
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
@@ -294,7 +350,10 @@ pub fn start(
                         let header = &*header;
                         Some((header, std::slice::from_raw_parts(data, header.saved_size as usize)))
                     }
-                    0 | 1 => None, // nothing arrived in time
+                    0 | 1 => {
+                        wait_for_packet(wait_handle);
+                        None // nothing arrived in time
+                    }
                     -2 => return Ok(()),
                     _ => return Err(CaptureError::Other(handle.problem())),
                 }
@@ -306,6 +365,35 @@ pub fn start(
                     time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos() as u64);
                 }
                 let wire_size = u64::from(if header.wire_size == 0 { header.saved_size } else { header.wire_size });
+                let mut traffic = traffic.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                traffic.add(link_type, data, wire_size, time);
+                seen += 1;
+            }
+        }
+        Ok(())
+    });
+    Ok(Capture { stop, thread: Some(thread) })
+}
+
+/// Captures with what the system has built in
+fn start_built_in(
+    interface: &str,
+    traffic: Arc<Mutex<Traffic>>,
+    count: Option<u64>,
+    filter: Option<&str>,
+) -> Result<Capture, CaptureError> {
+    if filter.is_some() {
+        return Err(CaptureError::FilterNeedsLibrary);
+    }
+    let mut source = sockets::open(interface)?;
+    let link_type = source.link_type;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let mut seen = 0;
+        while !stopped.load(Ordering::SeqCst) && count.is_none_or(|count| seen < count) {
+            if let Some((data, wire_size)) = source.next()? {
+                let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos() as u64);
                 let mut traffic = traffic.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 traffic.add(link_type, data, wire_size, time);
                 seen += 1;
