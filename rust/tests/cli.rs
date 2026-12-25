@@ -236,6 +236,9 @@ fn real_capture(capture: &str, packets: &[(&str, usize)], options: &[&str]) -> V
     };
     let _ = Command::new("ip").args(["link", "delete", "pcaptest0"]).stderr(Stdio::null()).status();
     ip("link add pcaptest0 type veth peer name pcaptest1");
+    // Without IPv6 addresses of their own, so that the interfaces send nothing by themselves
+    ip("link set pcaptest0 addrgenmode none");
+    ip("link set pcaptest1 addrgenmode none");
     ip("link set pcaptest0 up");
     ip("link set pcaptest1 up");
     // What is sent to 192.0.43.8 goes down the cable, without asking who has that address
@@ -345,7 +348,7 @@ fn real_capture_with_raw_sockets() {
             break;
         }
     }
-    assert!(start.iter().any(|line| line.contains("Windows raw sockets are used")), "{start:#?}");
+    assert!(start.iter().any(|line| line.contains("Packets are read with Windows raw sockets")), "{start:#?}");
     for _ in 0..3 {
         socket.send(b"0123456789").unwrap();
     }

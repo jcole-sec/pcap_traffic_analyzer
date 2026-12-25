@@ -324,8 +324,8 @@ fn capture_live(arguments: &Arguments, interface: &str, saved: Option<SavedLooku
     let source = format!("live capture on {interface}{filter}");
     if live::built_in() {
         console::print(if cfg!(windows) {
-            "[*] Npcap was not found, so Windows raw sockets are used. They see IP packets only, count sizes without \
-             the Ethernet header, and can miss traffic."
+            "[*] Npcap is not used. Packets are read with Windows raw sockets, which see IP packets only, count \
+             sizes without the Ethernet header, and can miss traffic."
         } else {
             "[*] libpcap is not used. Packets are read with a Linux packet socket."
         });

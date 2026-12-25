@@ -72,9 +72,9 @@ If the library is not found, a capture starts anyway on Linux and Windows, and s
 
 | | Linux | Windows |
 |---|---|---|
-| Uses | a packet socket | raw sockets, one for each address of the interface |
+| Uses | a packet socket | two raw sockets, for IPv4 and IPv6 |
 | Sees | whole frames in both directions, as libpcap does | IP packets only |
-| Sizes | as with libpcap | without the Ethernet header, so 14 bytes less for each packet |
+| Sizes | as with libpcap, except that a VLAN tag that the network card removed is not counted | without the Ethernet header, so 14 bytes less for each packet |
 | Interfaces | Ethernet, Wi-Fi, loopback and tunnels that carry plain IP packets | chosen by the name or description that Windows shows, by the name that Npcap uses, or by one of its IP addresses |
 
 On Windows the system decides what a raw socket gets to see, so some traffic can be missing, and the firewall can hold back incoming packets. IPv6 packets are counted only if Windows passes them on whole. For a full capture, install Npcap.

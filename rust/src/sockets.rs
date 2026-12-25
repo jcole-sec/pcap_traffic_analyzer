@@ -78,11 +78,11 @@ mod system {
                 return None;
             }
             let socket = OwnedFd::from_raw_fd(socket);
-            if libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFHWADDR, &raw mut request) != 0 {
+            if libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFHWADDR as _, &raw mut request) != 0 {
                 return None;
             }
             let kind = u32::from(request.ifr_ifru.ifru_hwaddr.sa_family);
-            if libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS, &raw mut request) != 0 {
+            if libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS as _, &raw mut request) != 0 {
                 return None;
             }
             Some((kind, request.ifr_ifru.ifru_flags as u16 as u32))
@@ -209,7 +209,6 @@ mod system {
 
 #[cfg(windows)]
 mod system {
-    use std::collections::VecDeque;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -227,7 +226,6 @@ mod system {
     use crate::packet::LINK_RAW;
 
     const BUFFER_TOO_SMALL: u32 = 111; // ERROR_BUFFER_OVERFLOW
-    const MAX_SOCKETS: usize = 60; // fewer than select can wait for
     const ALL_PACKETS: u32 = 1; // RCVALL_ON: also packets for other computers
     const OWN_PACKETS: u32 = 3; // RCVALL_IPLEVEL: for interfaces that cannot do the above
     const RECEIVE_BUFFER: i32 = 4 * 1024 * 1024;
@@ -252,7 +250,7 @@ mod system {
 
     pub struct Source {
         sockets: Vec<(Socket, bool)>, // with whether it is for IPv6
-        ready: VecDeque<usize>,
+        ready: Vec<usize>,
     }
 
     /// Returns text that Windows stores as 16-bit characters and ends with a 0
@@ -283,6 +281,7 @@ mod system {
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         let mut size: u32 = 64 * 1024;
         let mut memory: Vec<u64> = Vec::new(); // of 64-bit numbers, so that it is aligned for the structures
+        let mut listed = false;
         for _ in 0..4 {
             memory = vec![0; (size as usize).div_ceil(8)];
             // SAFETY: the memory has at least the size that is passed
@@ -296,12 +295,18 @@ mod system {
                 )
             };
             match status {
-                0 => break,
+                0 => {
+                    listed = true;
+                    break;
+                }
                 BUFFER_TOO_SMALL => continue, // the needed size is now known
                 code => {
                     return Err(CaptureError::Other(format!("Windows could not list the interfaces (error {code})")))
                 }
             }
+        }
+        if !listed {
+            return Err(CaptureError::Other("Windows could not list the interfaces".into()));
         }
         let mut found = Vec::new();
         let mut adapter: *const IP_ADAPTER_ADDRESSES_LH = memory.as_ptr().cast();
@@ -411,9 +416,14 @@ mod system {
                     || address.is_some_and(|address| adapter.addresses.iter().any(|(ip, _)| *ip == address))
             })
             .ok_or(CaptureError::UnknownInterface)?;
-        let mut sockets = Vec::new();
+        // One socket for IPv4 and one for IPv6. Each gets all packets of the interface, whichever of its
+        // addresses it is bound to, so more of them would count every packet more than once.
+        let mut sockets: Vec<(Socket, bool)> = Vec::new();
         let mut problem = None;
-        for (ip, stored) in adapter.addresses.iter().take(MAX_SOCKETS) {
+        for (ip, stored) in &adapter.addresses {
+            if sockets.iter().any(|(_, ipv6)| *ipv6 == ip.is_ipv6()) {
+                continue;
+            }
             match open_socket(stored, ip.is_ipv6()) {
                 Ok(socket) => sockets.push((socket, ip.is_ipv6())),
                 Err(CaptureError::NoPermission(message)) => return Err(CaptureError::NoPermission(message)),
@@ -423,7 +433,7 @@ mod system {
         if sockets.is_empty() {
             return Err(problem.unwrap_or(CaptureError::UnknownInterface));
         }
-        Ok((Source { sockets, ready: VecDeque::new() }, LINK_RAW))
+        Ok((Source { sockets, ready: Vec::new() }, LINK_RAW))
     }
 
     impl Source {
@@ -447,7 +457,7 @@ mod system {
                     );
                 }
             }
-            let Some(index) = self.ready.pop_front() else {
+            let Some(index) = self.ready.pop() else {
                 return Ok(None);
             };
             let (socket, ipv6) = &self.sockets[index];
@@ -461,13 +471,14 @@ mod system {
                 return Err(failed("Could not read a packet"));
             }
             let packet = &buffer[..size as usize];
-            // Only whole packets are of use. An IPv6 packet says how much follows its first 40 bytes.
+            // Only whole packets are of use. An IPv6 packet says how much follows its first 40 bytes, or 0 where
+            // the network card is left to split up a large packet.
             let whole = match packet.first().map(|first| first >> 4) {
                 Some(4) => !ipv6,
                 Some(6) => {
                     *ipv6
                         && packet.len() >= 40
-                        && usize::from(u16::from_be_bytes([packet[4], packet[5]])) + 40 == packet.len()
+                        && [packet.len() - 40, 0].contains(&usize::from(u16::from_be_bytes([packet[4], packet[5]])))
                 }
                 _ => false,
             };
