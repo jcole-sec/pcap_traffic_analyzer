@@ -22,7 +22,7 @@ terminal_size = "0.4"
 unicode-width = "0.2"
 ureq = { version = "2.12", features = ["json"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

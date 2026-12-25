@@ -68,6 +68,8 @@ struct Pcap {
     next_ex: unsafe extern "C" fn(*mut c_void, *mut *mut PacketHeader, *mut *const u8) -> c_int,
     geterr: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     statustostr: unsafe extern "C" fn(c_int) -> *const c_char,
+    setnonblock: Option<unsafe extern "C" fn(*mut c_void, c_int, *mut c_char) -> c_int>,
+    get_selectable_fd: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
     close: unsafe extern "C" fn(*mut c_void),
 }
 
@@ -142,6 +144,8 @@ fn pcap() -> Result<&'static Pcap, CaptureError> {
                 next_ex: *library.get(b"pcap_next_ex\0").ok()?,
                 geterr: *library.get(b"pcap_geterr\0").ok()?,
                 statustostr: *library.get(b"pcap_statustostr\0").ok()?,
+                setnonblock: library.get(b"pcap_setnonblock\0").ok().map(|function| *function),
+                get_selectable_fd: library.get(b"pcap_get_selectable_fd\0").ok().map(|function| *function),
                 close: *library.get(b"pcap_close\0").ok()?,
             })
         }
@@ -204,6 +208,26 @@ impl Drop for Handle {
 }
 
 impl Handle {
+    /// Makes reads return at once, and returns what to wait on for the next packet. A read of libpcap does not
+    /// always end by itself while an interface is silent, and then a stop would not be noticed.
+    #[cfg(unix)]
+    fn wait_handle(&self) -> Option<c_int> {
+        let (setnonblock, get_selectable_fd) = (self.pcap.setnonblock?, self.pcap.get_selectable_fd?);
+        let mut problem = [0 as c_char; ERROR_BUFFER];
+        // SAFETY: the handle is active and the buffer has the size that libpcap expects
+        unsafe {
+            let descriptor = get_selectable_fd(self.pointer);
+            (descriptor >= 0 && setnonblock(self.pointer, 1, problem.as_mut_ptr()) == 0).then_some(descriptor)
+        }
+    }
+
+    /// On Windows the reads of Npcap end after the timeout
+    #[cfg(not(unix))]
+    fn wait_handle(&self) -> Option<c_int> {
+        let _ = (self.pcap.setnonblock, self.pcap.get_selectable_fd);
+        None
+    }
+
     fn problem(&self) -> String {
         // SAFETY: the handle is open, and libpcap returns text that ends with a 0 byte
         unsafe { text((self.pcap.geterr)(self.pointer)) }
@@ -228,6 +252,18 @@ impl Handle {
         }
         Ok(())
     }
+}
+
+/// Waits a short time for a packet, where reads do not wait by themselves
+fn wait_for_packet(wait_handle: Option<c_int>) {
+    #[cfg(unix)]
+    if let Some(descriptor) = wait_handle {
+        let mut waiting = libc::pollfd { fd: descriptor, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one entry is passed, as the count says
+        unsafe { libc::poll(&mut waiting, 1, READ_TIMEOUT) };
+    }
+    #[cfg(not(unix))]
+    let _ = wait_handle;
 }
 
 /// A capture that runs in the background
@@ -296,6 +332,7 @@ pub fn start(
     }
     // SAFETY: the handle is active
     let link_type = unsafe { (pcap.datalink)(pointer) } as u32;
+    let wait_handle = handle.wait_handle();
 
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
@@ -313,7 +350,10 @@ pub fn start(
                         let header = &*header;
                         Some((header, std::slice::from_raw_parts(data, header.saved_size as usize)))
                     }
-                    0 | 1 => None, // nothing arrived in time
+                    0 | 1 => {
+                        wait_for_packet(wait_handle);
+                        None // nothing arrived in time
+                    }
                     -2 => return Ok(()),
                     _ => return Err(CaptureError::Other(handle.problem())),
                 }
