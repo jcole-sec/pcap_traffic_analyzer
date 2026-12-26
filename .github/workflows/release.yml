@@ -25,11 +25,11 @@ defaults:
     shell: bash
 
 jobs:
-  build:
-    name: Test and package
+  version:
+    name: Set version
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -44,7 +44,8 @@ jobs:
           BUMP: ${{ inputs.bump }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          current=$(sed -n "s/^__version__ = '\([0-9.]*\)'.*$/\1/p" pcap_analyzer.py)
+          # Fails if the two builds hold different versions
+          current=$(python3 .github/scripts/set_version.py)
           [[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo "::error::Unexpected version '$current'"; exit 1; }
           major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
           case "$BUMP" in
@@ -54,7 +55,6 @@ jobs:
             major) version=$((major + 1)).0.0 ;;
             *) echo "::error::Unknown bump '$BUMP'"; exit 1 ;;
           esac
-          sed -i "s/^__version__ = '[0-9.]*'/__version__ = '$version'/" pcap_analyzer.py
           tagged=$(git ls-remote --tags origin "refs/tags/v$version" | cut -f1)
           if [ -n "$tagged" ]; then
             # An earlier run may have pushed the tag and then failed to publish the release.
@@ -70,6 +70,94 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Version: **$version** (bump: $BUMP)" >> "$GITHUB_STEP_SUMMARY"
 
+  # The program that most people use: one file for each system, without anything to install
+  rust:
+    name: Build for ${{ matrix.name }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false # so that one failure does not hide the results of the others
+      matrix:
+        include:
+          # On the oldest Linux runners, so that the programs also start on older systems
+          - { name: linux-x86_64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, test: true }
+          - { name: linux-arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, test: true }
+          - { name: windows-x86_64, os: windows-latest, target: x86_64-pc-windows-msvc, test: true }
+          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin, test: true }
+          # Built on a Mac with an Apple processor, which cannot be relied on to run it
+          - { name: macos-x86_64, os: macos-latest, target: x86_64-apple-darwin, test: false }
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      NAME: pcap_analyzer-v${{ needs.version.outputs.version }}-${{ matrix.name }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set version
+        run: python3 .github/scripts/set_version.py "$VERSION" || python .github/scripts/set_version.py "$VERSION"
+
+      - name: Install the Rust target
+        run: rustup target add "$TARGET"
+
+      - name: Test
+        if: matrix.test
+        working-directory: rust
+        run: cargo test --locked --target "$TARGET"
+
+      # On Windows without a need for the Visual C++ runtime, so that the one file is enough
+      - name: Build
+        working-directory: rust
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Verify version
+        if: matrix.test
+        working-directory: rust
+        run: test "$("target/$TARGET/release/pcap_analyzer" --version | tr -d '\r')" = "pcap_analyzer $VERSION"
+
+      - name: Package
+        run: |
+          mkdir dist "$NAME"
+          cp readme.md "$NAME/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "rust/target/$TARGET/release/pcap_analyzer.exe" "$NAME/"
+            7z a "dist/$NAME.zip" "$NAME" > /dev/null
+          else
+            cp "rust/target/$TARGET/release/pcap_analyzer" "$NAME/"
+            tar -czf "dist/$NAME.tar.gz" "$NAME"
+          fi
+          cd dist
+          if command -v sha256sum > /dev/null; then sha256sum -- * | tee "$NAME.sums"; else shasum -a 256 -- * | tee "$NAME.sums"; fi
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist
+          if-no-files-found: error
+
+  python:
+    name: Test and package the Python build
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set version
+        run: python3 .github/scripts/set_version.py "$VERSION"
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
@@ -82,8 +170,6 @@ jobs:
           pip install -r requirements.txt
 
       - name: Test and verify version
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           python -m unittest discover tests
           sudo unshare -n env "PATH=$PATH" python -m unittest discover tests -k RealCapture
@@ -93,38 +179,43 @@ jobs:
         run: |
           mkdir dist
           cp pcap_analyzer.py requirements.txt dist/
-          cd dist && sha256sum pcap_analyzer.py requirements.txt | tee SHA256SUMS
+          cd dist && sha256sum pcap_analyzer.py requirements.txt | tee python.sums
 
       - name: Upload package
         uses: actions/upload-artifact@v7
         with:
-          name: dist
+          name: dist-python
           path: dist
           if-no-files-found: error
 
   publish:
     name: Publish release
-    needs: build
+    needs: [version, rust, python]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     env:
-      VERSION: ${{ needs.build.outputs.version }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download package
+      - name: Download packages
         uses: actions/download-artifact@v8
         with:
-          name: dist
+          pattern: dist-*
           path: dist
+          merge-multiple: true
 
       - name: Verify checksums
         working-directory: dist
-        run: sha256sum --check SHA256SUMS
+        run: |
+          cat -- *.sums > SHA256SUMS
+          rm -- *.sums
+          sha256sum --check SHA256SUMS
+          test "$(ls | wc -l)" = "$(($(wc -l < SHA256SUMS) + 1))" # no file without a checksum
 
       # The push is rejected if main has moved since the tests started, so the tag
       # always points at the source that was tested
@@ -135,8 +226,9 @@ jobs:
         run: |
           git config user.name "$AUTHOR"
           git config user.email "$AUTHOR_ID+$AUTHOR@users.noreply.github.com"
-          cp dist/pcap_analyzer.py pcap_analyzer.py
-          git add pcap_analyzer.py
+          python3 .github/scripts/set_version.py "$VERSION"
+          cmp pcap_analyzer.py dist/pcap_analyzer.py # what is committed is what was tested
+          git add pcap_analyzer.py rust/Cargo.toml rust/Cargo.lock
           git diff --cached --quiet || git commit -m "Release v$VERSION"
           git rev-parse --quiet --verify "refs/tags/v$VERSION" > /dev/null || git tag "v$VERSION"
           git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
@@ -145,7 +237,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          files=(dist/pcap_analyzer.py dist/requirements.txt dist/SHA256SUMS)
+          files=(dist/*)
           # gh creates a draft, uploads the files and then publishes, so a failed run can leave a draft
           if [ "$(gh release view "v$VERSION" --json isDraft --jq .isDraft 2> /dev/null)" = true ]; then
             gh release upload "v$VERSION" "${files[@]}" --clobber
