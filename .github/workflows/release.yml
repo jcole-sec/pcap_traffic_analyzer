@@ -163,13 +163,15 @@ jobs:
         with:
           python-version: '3.10' # the oldest supported version
           cache: pip
+          cache-dependency-path: python/requirements.txt
 
       - name: Install dependencies
         run: |
           sudo apt-get install -y --no-install-recommends libpcap0.8
-          pip install -r requirements.txt
+          pip install -r python/requirements.txt
 
       - name: Test and verify version
+        working-directory: python
         run: |
           python -m unittest discover tests
           sudo unshare -n env "PATH=$PATH" python -m unittest discover tests -k RealCapture
@@ -178,7 +180,7 @@ jobs:
       - name: Package
         run: |
           mkdir dist
-          cp pcap_analyzer.py requirements.txt dist/
+          cp python/pcap_analyzer.py python/requirements.txt dist/
           cd dist && sha256sum pcap_analyzer.py requirements.txt | tee python.sums
 
       - name: Upload package
@@ -227,8 +229,8 @@ jobs:
           git config user.name "$AUTHOR"
           git config user.email "$AUTHOR_ID+$AUTHOR@users.noreply.github.com"
           python3 .github/scripts/set_version.py "$VERSION"
-          cmp pcap_analyzer.py dist/pcap_analyzer.py # what is committed is what was tested
-          git add pcap_analyzer.py rust/Cargo.toml rust/Cargo.lock
+          cmp python/pcap_analyzer.py dist/pcap_analyzer.py # what is committed is what was tested
+          git add python/pcap_analyzer.py rust/Cargo.toml rust/Cargo.lock
           git diff --cached --quiet || git commit -m "Release v$VERSION"
           git rev-parse --quiet --verify "refs/tags/v$VERSION" > /dev/null || git tag "v$VERSION"
           git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"

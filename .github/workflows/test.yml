@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    working-directory: python
+
 jobs:
   test:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
@@ -30,6 +34,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
+          cache-dependency-path: python/requirements.txt
 
       - name: Install dependencies
         run: pip install -r requirements.txt
