@@ -1239,7 +1239,7 @@ class RealCaptureTest(unittest.TestCase):
 class RepositoryTest(unittest.TestCase):
     def test_text_files_are_plain_ascii(self):
         """No emoji or special symbols. A character that the code needs is written as an escape, such as \\uff1d."""
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         checked = []
         for folder, folders, files in os.walk(root):
             folders[:] = [name for name in folders if name not in ('.git', 'samples', 'assets', '__pycache__', 'target')
@@ -1261,7 +1261,7 @@ class RepositoryTest(unittest.TestCase):
 
     def test_both_builds_have_the_same_version(self):
         """A release holds both builds, and the workflow sets the version in these three files."""
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         for name, pattern in (('Cargo.toml', r'(?m)^\[package\]\n(?:(?!\[).*\n)*?version = "([0-9.]+)"'),
                               ('Cargo.lock', r'(?m)^name = "pcap_analyzer"\nversion = "([0-9.]+)"')):
             with open(os.path.join(root, 'rust', name), encoding='utf-8') as file:

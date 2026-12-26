@@ -4,7 +4,7 @@
 
 pcap_analyzer is a program that will recurse through a provided directory to identify pcaps, or capture live traffic from a network interface, extract unique public IPs, and provide security intelligence via a user-friendly graph output.
 
-It is one program file, written in Rust, for Linux, Windows and macOS. Nothing else has to be installed to read capture files. The earlier [Python build](#python-build), `pcap_analyzer.py`, takes the same options and saves the same files, and stays in this repository.
+It is one program file, written in Rust, for Linux, Windows and macOS. Nothing else has to be installed to read capture files. The earlier [Python build](python/readme.md), `pcap_analyzer.py`, takes the same options and saves the same files, and stays in this repository.
 
 ## Why?
 
@@ -213,26 +213,7 @@ The exit code is 0, or 1 if a pcap could not be read (the others are still proce
 
 ## Python build
 
-`pcap_analyzer.py` is the build this tool started with. It takes the same options, shows the same table and saves the same files, and both builds can share one `--cache` file. Use it where Python is at hand and a program file is not wanted, or for the kinds of tunnels that only Scapy reads.
-
-```
-pip3 install -r requirements.txt
-python3 pcap_analyzer.py -d samples/
-```
-
-It requires Python 3.10 or later. `pcap_analyzer.py` and `requirements.txt` are also part of each release.
-
-How it differs:
-
-- Speed. The five samples take about 45 seconds, and about 0.2 seconds with the Rust build on the same computer.
-- Live capture always needs libpcap or Npcap.
-- On Windows, `--list-interfaces` shows the short names, such as `Wi-Fi`, and `-i` takes those.
-- Long messages are wrapped to the window width.
-- Scapy opens more kinds of tunnels. The Rust build reads Ethernet, VLAN tags, Linux cooked captures, loopback and raw IP captures, IPv4 and IPv6 inside each other, and GRE.
-- In pcapng files, a time offset of the interface (`if_tsoffset`) is left out of the times. The Rust build adds it. Few programs write one.
-- `3fff::/20`, which is reserved for documentation, counts as public with Python versions before 3.13.
-
-The saved CSV and JSON files of the two builds are identical byte for byte for the five sample captures, and a workflow compares them on every change.
+`pcap_analyzer.py`, in the [python](python/readme.md) folder, is the build this tool started with. It takes the same options, shows the same table and saves the same files, and both builds can share one `--cache` file. Its readme says how to install and run it, and how it differs.
 
 ## Development
 
@@ -246,15 +227,11 @@ cargo test
 For the Python build:
 
 ```
+cd python
 python3 -m unittest discover tests
 ```
 
-Each build has one more test that captures real packets from a virtual interface. They are skipped unless asked for, and need root on Linux:
-
-```
-sudo unshare -n env "PATH=$PATH" "HOME=$HOME" cargo test --test cli -- --ignored
-sudo unshare -n python3 -m unittest discover tests -k RealCapture
-```
+Each build has one more test that captures real packets from a virtual interface. They are skipped unless asked for, and need root on Linux. The readmes of the [rust](rust/readme.md) and [python](python/readme.md) folders say how to run them.
 
 The tests run on Linux, Windows and macOS, those of the Python build each with Python 3.10 and 3.14.
 

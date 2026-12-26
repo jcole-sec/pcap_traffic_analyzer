@@ -33,7 +33,7 @@ target/release/pcap_analyzer --version
 
 The program file is `target/release/pcap_analyzer` (`pcap_analyzer.exe` on Windows).
 
-The version in `Cargo.toml` is that of the [Python build](../pcap_analyzer.py), and a test keeps the two the same. The `Release` workflow sets it with `.github/scripts/set_version.py`.
+The version in `Cargo.toml` is that of the [Python build](../python/readme.md), and a test keeps the two the same. The `Release` workflow sets it with `.github/scripts/set_version.py`.
 
 ## Tests
 
